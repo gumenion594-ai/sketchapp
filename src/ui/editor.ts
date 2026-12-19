@@ -6,6 +6,7 @@ import {
 } from '../model/types';
 import { parseCurve, curveKind } from '../model/anim';
 import { editCurve } from './curveEditor';
+import { searchImages, Credit } from './imageSearch';
 import { copyForNewFrame, changedPaths, interpolateAround, byId, sceneOf, EASINGS, instanceChanges, applyInstChanges, InstChange } from '../model/anim';
 import { FrameBox } from './frames';
 import { SoundEditor } from './soundEditor';
@@ -2492,17 +2493,28 @@ export class Editor {
     return o;
   }
 
-  private async addObject(type: ObjType, inside: boolean) {
+  /** Add → Search pictures online: the picture comes in as a Reference image. */
+  private async addSearchedImage(inside: boolean) {
+    const r = await searchImages();
+    if (!r) return;
+    await this.addObject('image', inside, { file: new File([r.blob], 'picture', { type: r.blob.type }), credit: r.credit });
+  }
+
+  private async addObject(type: ObjType, inside: boolean, found?: { file: File; credit: Credit }) {
     const o = this.newObjOf(type);
     if (!o) return;
+    if (found) {
+      o.reference = true;
+      o.name = (found.credit.title || 'Reference').slice(0, 32);
+    }
     if (type === 'image' || type === 'pattern') {
-      const file = await pickImageFile();
+      const file = found?.file ?? await pickImageFile();
       if (!file) return;
       const { src, w, h: ih } = await fileToDataUrl(file, 2048);
       if (type === 'pattern') o.props = { src, scale: 1 };
       else {
         const s = Math.min(1, (this.meta.width * 0.8) / w, (this.meta.height * 0.8) / ih);
-        o.props = { src, w: Math.round(w * s), h: Math.round(ih * s) };
+        o.props = { src, w: Math.round(w * s), h: Math.round(ih * s), ...(found ? { credit: found.credit } : {}) };
         o.x = Math.round((this.meta.width - w * s) / 2); o.y = Math.round((this.meta.height - ih * s) / 2);
       }
     }
@@ -2749,8 +2761,10 @@ export class Editor {
         h('div', { class: 'menu-head' }, title),
         h('div', { class: 'add-grid' }, ...items.map(([t, label]) =>
           h('button', { class: 'add-item', onclick: () => { close(); this.addObject(t, inside); } },
-            h('span', { class: 'mi-ic', html: typeIcon(t, t === 'color' ? this.settings.color : undefined) }), label))))),
-      h('p', { class: 'pm-note' }, this.anim ? '3D objects, Material, Particle, Sound and Transition come later.' : '3D objects, Material and Particle come with the 3D view.'),
+            h('span', { class: 'mi-ic', html: typeIcon(t, t === 'color' ? this.settings.color : undefined) }), label))),
+        title === 'Draw' ? h('button', { class: 'btn small full add-search', title: 'Find a reference picture online (Openverse, Wikimedia Commons, or Google Images in the browser)', onclick: () => { close(); void this.addSearchedImage(inside); } },
+          h('span', { class: 'mi-ic', html: icons.search }), 'Search pictures online…') : null)),
+      h('p', { class: 'pm-note' }, '3D objects, Material and Particle come with the 3D view.'),
     );
     close = popover(anchor, box, 'left');
   }
@@ -3178,6 +3192,17 @@ export class Editor {
           const r = await fileToDataUrl(f, 2048);
           set('Replace image', 'src', r.src, P.src);
         });
+        btn('Replace from online search…', async () => {
+          const found = await searchImages();
+          if (!found) return;
+          const r = await fileToDataUrl(new File([found.blob], 'picture', { type: found.blob.type }), 2048);
+          this.change('Replace image', () => { const x = findObj(this.root, o.id); if (x) x.props = { ...x.props, src: r.src, credit: found.credit }; });
+        });
+        if (P.credit) {
+          const c = P.credit as Credit;
+          const link = c.page ? h('a', { href: c.page, target: '_blank', rel: 'noopener' }, 'source') : null;
+          box.append(h('p', { class: 'pm-note' }, `“${c.title}”${c.creator ? ' by ' + c.creator : ''}${c.license ? ' · ' + c.license : ''} · ${c.source} `, link));
+        }
         num('Width', 'w', 100, 4, Math.max(4000, P.w ?? 0), 1, (v) => v + ' px');
         num('Height', 'h', 100, 4, Math.max(4000, P.h ?? 0), 1, (v) => v + ' px');
         box.append(h('p', { class: 'pm-note' }, 'Extract lines comes later.'));

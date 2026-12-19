@@ -78,6 +78,7 @@ export const icons = {
   newFrame: P('<rect x="4" y="5" width="12" height="14" rx="1.5"/><path d="M19 9v6M16 12h6"/>'),
   newScene: P('<rect x="3" y="5" width="13" height="14" rx="1.5"/><path d="M3 9h13M20 9v6M17 12h6"/>'),
   frames: P('<rect x="3" y="6" width="5" height="12" rx="1"/><rect x="9.5" y="6" width="5" height="12" rx="1"/><rect x="16" y="6" width="5" height="12" rx="1"/>'),
+  search: P('<circle cx="10.5" cy="10.5" r="6.5"/><path d="M15.5 15.5L21 21"/>'),
 };
 
 /** Object-type symbols from the design doc's object table. */
