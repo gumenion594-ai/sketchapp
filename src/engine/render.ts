@@ -222,3 +222,22 @@ export function sampleColor(root: Obj, env: Omit<RenderEnv, 'exporting' | 'clipT
   if (d[3] === 0) return null;
   return '#' + [d[0], d[1], d[2]].map((v) => v.toString(16).padStart(2, '0')).join('');
 }
+
+/** Exact bounds (doc coords) of what an object tree paints inside a rough box, or null if nothing. */
+export function renderExportArea(root: Obj, env: Omit<RenderEnv, 'exporting' | 'clipToCanvas' | 'stroke'>,
+  box: { x0: number; y0: number; x1: number; y1: number }) {
+  const bw = box.x1 - box.x0, bh = box.y1 - box.y0;
+  const s = Math.min(1, 512 / Math.max(bw, bh));
+  const w = Math.max(1, Math.ceil(bw * s)), h = Math.max(1, Math.ceil(bh * s));
+  const c = new OffscreenCanvas(w, h);
+  const ctx = c.getContext('2d', { willReadFrequently: true })!;
+  new Renderer().render(ctx, new DOMMatrix().scale(s, s).translate(-box.x0, -box.y0), w, h, root,
+    { ...env, exporting: false, clipToCanvas: false, stroke: null });
+  const d = ctx.getImageData(0, 0, w, h).data;
+  let x0 = w, y0 = h, x1 = -1, y1 = -1;
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    if (d[(y * w + x) * 4 + 3] > 8) { if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; }
+  }
+  if (x1 < 0) return null;
+  return { x0: box.x0 + x0 / s, y0: box.y0 + y0 / s, x1: box.x0 + (x1 + 1) / s, y1: box.y0 + (y1 + 1) / s };
+}

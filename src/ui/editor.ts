@@ -5,7 +5,7 @@ import {
 } from '../model/types';
 import { TileLayer, TILE, copyTile, tileIsEmpty, parseKey, makeTile, TileCanvas } from '../engine/tiles';
 import { Stroke, PenKind, PenSettings, PEN_INFO, ERASER_DEFAULTS } from '../engine/brushes';
-import { Renderer, RenderEnv, workRect, renderExport, sampleColor } from '../engine/render';
+import { Renderer, RenderEnv, workRect, renderExport, renderExportArea, sampleColor } from '../engine/render';
 import { History } from '../engine/history';
 import { store, TileRecord } from '../store/db';
 import { h, toast, popover, menuList, prompt, dialog } from './dom';
@@ -44,6 +44,9 @@ export class Editor {
   history: History;
   view = new DOMMatrix();
   exportView = false;
+  /** Object view: only this object is shown, big on the screen. Drawing still works. */
+  objectViewId: string | null = null;
+  private ovLabel!: HTMLElement;
   solo: Set<string> | null = null;
 
   el!: HTMLElement;
@@ -146,6 +149,10 @@ export class Editor {
   private afterTreeChange() {
     walk(this.root, (o) => { if (o.type === 'drawing') this.layerFor(o); });
     if (!findObj(this.root, this.selectedId)) this.selectedId = this.root.id;
+    if (this.objectViewId) {
+      const ov = findObj(this.root, this.objectViewId);
+      if (!ov) this.setObjectView(null); else this.ovLabel.textContent = ov.name;
+    }
     this.markDirty();
     this.renderPanel();
     this.requestRender();
@@ -165,9 +172,10 @@ export class Editor {
     this.toolBtns.move = h('button', { class: 'tb-btn', title: 'Move (V) · tap an object to select it', html: icons.move, onclick: () => this.setTool(this.settings.tool === 'move' ? 'pen' : 'move') });
     this.undoBtn = h('button', { class: 'tb-btn', title: 'Undo (two-finger tap, Ctrl+Z)', html: icons.undo, onclick: () => this.undo() });
     this.redoBtn = h('button', { class: 'tb-btn', title: 'Redo (three-finger tap, Ctrl+Y)', html: icons.redo, onclick: () => this.redo() });
+    this.toolBtns.objectView = h('button', { class: 'tb-btn', title: 'Object view (O) · show only the selected object', html: icons.objectView, onclick: () => this.setObjectView(this.objectViewId ? null : this.selectedId) });
     const evBtn = h('button', { class: 'tb-btn', title: 'Export view', html: icons.exportView, onclick: () => this.setExportView(true) });
     const exBtn = h('button', { class: 'tb-btn', title: 'Export', html: icons.export, onclick: () => this.exportDialog() });
-    top.append(backBtn, title, h('div', { class: 'tb-spacer' }), this.toolBtns.move, h('div', { class: 'tb-sep' }), this.undoBtn, this.redoBtn, h('div', { class: 'tb-sep' }), evBtn, exBtn);
+    top.append(backBtn, title, h('div', { class: 'tb-spacer' }), this.toolBtns.move, h('div', { class: 'tb-sep' }), this.undoBtn, this.redoBtn, h('div', { class: 'tb-sep' }), this.toolBtns.objectView, evBtn, exBtn);
 
     // tools column
     const tools = h('div', { class: 'toolcol' });
@@ -181,7 +189,11 @@ export class Editor {
     this.stage = h('canvas', { class: 'stage' });
     this.zoomLabel = h('button', { class: 'zoom-label', title: 'Fit to screen', onclick: () => this.fit() });
     const exitEV = h('button', { class: 'exit-ev', onclick: () => this.setExportView(false) }, h('span', { html: icons.close, class: 'ic' }), 'Exit export view');
-    this.stageWrap = h('div', { class: 'stage-wrap' }, this.stage, this.zoomLabel, exitEV);
+    this.ovLabel = h('span', { class: 'ov-name' });
+    const ovBar = h('div', { class: 'ov-bar' },
+      h('span', { class: 'ov-kicker' }, 'Object view'), this.ovLabel,
+      h('button', { class: 'ov-close', title: 'Exit object view', html: icons.close, onclick: () => this.setObjectView(null) }));
+    this.stageWrap = h('div', { class: 'stage-wrap' }, this.stage, this.zoomLabel, exitEV, ovBar);
 
     // objects panel
     this.paramBox = h('div', { class: 'params' });
@@ -222,13 +234,56 @@ export class Editor {
 
   fit() {
     const r = this.stageWrap.getBoundingClientRect();
-    const pad = this.exportView ? 24 : 60;
-    const s = Math.min((r.width - pad * 2) / this.meta.width, (r.height - pad * 2) / this.meta.height);
+    let box = { x0: 0, y0: 0, x1: this.meta.width, y1: this.meta.height };
+    let pad = this.exportView ? 24 : 60;
+    if (this.objectViewId) {
+      const o = findObj(this.root, this.objectViewId);
+      // a Color or Group without drawings of its own takes the size of what it sits in
+      let b = o ? this.objBounds(o) : null;
+      let p = o ? findParent(this.root, o.id) : null;
+      while (!b && p && p.type !== 'canvas') { b = this.objBounds(p); p = findParent(this.root, p.id); }
+      if (b) box = this.tightBounds(o!, b);
+      pad = 48;
+    }
+    const bw = Math.max(1, box.x1 - box.x0), bh = Math.max(1, box.y1 - box.y0);
+    let s = Math.min((r.width - pad * 2) / bw, (r.height - pad * 2) / bh);
+    if (this.objectViewId) s = Math.min(s, 8);
     this.view = new DOMMatrix()
       .translate(r.width / 2, r.height / 2)
       .scale(s, s)
-      .translate(-this.meta.width / 2, -this.meta.height / 2);
+      .translate(-(box.x0 + bw / 2), -(box.y0 + bh / 2));
     this.requestRender();
+  }
+
+  /** Pixel-exact bounds of an object's paint, within the rough tile bounds. */
+  private tightBounds(o: Obj, rough: { x0: number; y0: number; x1: number; y1: number }) {
+    const c = renderExportArea(this.isolatedTree(o.id), this.envNoStroke(), rough);
+    if (!c) return rough;
+    return c;
+  }
+
+  /** A copy of the tree where only one object (and what's inside it) shows. Its parents still clip it. */
+  isolatedTree(id: string): Obj {
+    const r = cloneObj(this.root);
+    const target = findObj(r, id);
+    if (!target) return r;
+    const inside = new Set<string>();
+    walk(target, (c) => inside.add(c.id));
+    walk(r, (o) => { if (!inside.has(o.id)) o.visible = false; });
+    target.visible = true;
+    target.ignoreParentHide = true;
+    return r;
+  }
+
+  setObjectView(id: string | null) {
+    if (id && findObj(this.root, id)?.type === 'canvas') { toast('Select an object first, then tap Object view'); return; }
+    this.objectViewId = id;
+    if (id) this.solo = null;
+    this.el.classList.toggle('object-view', !!id);
+    this.toolBtns.objectView.classList.toggle('active', !!id);
+    if (id) this.ovLabel.textContent = findObj(this.root, id)?.name ?? '';
+    this.fit();
+    this.renderPanel();
   }
 
   requestRender() {
@@ -249,7 +304,12 @@ export class Editor {
     const env = this.env();
     const wr = workRect(env);
 
-    if (!this.exportView) {
+    if (this.objectViewId) {
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      ctx.fillStyle = '#f3f3f5';
+      ctx.fillRect(0, 0, w, hh);
+      this.drawChecker(ctx, m, wr);
+    } else if (!this.exportView) {
       // working area backdrop (checker shows where nothing is drawn)
       ctx.setTransform(m);
       ctx.fillStyle = '#eeeef1';
@@ -260,12 +320,12 @@ export class Editor {
       ctx.fillRect(0, 0, this.meta.width, this.meta.height);
     }
 
-    const root = this.solo ? this.soloTree() : this.root;
+    const root = this.objectViewId ? this.isolatedTree(this.objectViewId) : this.solo ? this.soloTree() : this.root;
     this.renderer.render(ctx, m, w, hh, root, env);
 
     ctx.setTransform(m);
     const scale = Math.hypot(m.a, m.b);
-    if (!this.exportView) {
+    if (!this.exportView && !this.objectViewId) {
       // dim the working area outside the canvas
       ctx.fillStyle = 'rgba(30,32,40,0.13)';
       ctx.beginPath();
@@ -284,6 +344,29 @@ export class Editor {
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     this.zoomLabel.textContent = Math.round(Math.hypot(this.view.a, this.view.b) * 100) + '%';
   }
+
+  /** Light checkerboard so see-through parts of an object are visible in Object view. */
+  private drawChecker(ctx: CanvasRenderingContext2D, m: DOMMatrix, wr: { x: number; y: number; w: number; h: number }) {
+    if (!this.checker) {
+      const c = new OffscreenCanvas(16, 16);
+      const g = c.getContext('2d')!;
+      g.fillStyle = '#ffffff'; g.fillRect(0, 0, 16, 16);
+      g.fillStyle = '#e9e9ed'; g.fillRect(0, 0, 8, 8); g.fillRect(8, 8, 8, 8);
+      this.checker = ctx.createPattern(c, 'repeat');
+    }
+    ctx.setTransform(m);
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(wr.x, wr.y, wr.w, wr.h);
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.save();
+    ctx.setTransform(m);
+    ctx.beginPath(); ctx.rect(wr.x, wr.y, wr.w, wr.h); ctx.clip();
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.fillStyle = this.checker!;
+    ctx.fillRect(0, 0, this.stage.width, this.stage.height);
+    ctx.restore();
+  }
+  private checker: CanvasPattern | null = null;
 
   private drawSelectionBox(ctx: CanvasRenderingContext2D, scale: number, dpr: number) {
     const b = this.objBounds(this.selected);
@@ -428,6 +511,8 @@ export class Editor {
     else if (k === 'v') this.setTool('move');
     else if (k === '0') this.fit();
     else if (k === 'escape' && this.exportView) this.setExportView(false);
+    else if (k === 'escape' && this.objectViewId) this.setObjectView(null);
+    else if (k === 'o') this.setObjectView(this.objectViewId ? null : this.selectedId);
     else if (k === '[') this.bumpSize(-1);
     else if (k === ']') this.bumpSize(1);
   }
@@ -776,7 +861,9 @@ export class Editor {
       style: { paddingLeft: 4 + depth * 14 + 'px' },
       onclick: () => {
         if (this.selectedId === o.id) { this.renameObj(o); return; }
-        this.selectedId = o.id; this.renderPanel(); this.requestRender();
+        this.selectedId = o.id;
+        if (this.objectViewId && o.type !== 'canvas') { this.setObjectView(o.id); return; }
+        this.renderPanel(); this.requestRender();
       },
     }, eye, caret, h('span', { class: 'row-type', html: typeIcon }), name, ...tags, preview);
     return row;
@@ -1021,6 +1108,7 @@ export class Editor {
 
   // ---------- export ----------
   setExportView(on: boolean) {
+    if (on && this.objectViewId) this.setObjectView(null);
     this.exportView = on;
     this.el.classList.toggle('export-view', on);
     requestAnimationFrame(() => { this.resize(); this.fit(); });

@@ -19,12 +19,13 @@ No AI, no paywalls, works fully offline.
   "Cannot be hidden by parent", Reference (left out of exports), opacity, blend modes, previews.
 - **Move tool**: tap an object to select it, drag to move it.
 - **Undo/redo**: 100 steps per open document.
+- **Object view**: shows only the selected object, big on the screen, on a checkerboard. You can still draw, erase and edit it; tap another object to switch, × to go back.
 - **Export view** and **Export** to PNG or JPG.
 - Saves automatically.
 
 ## Keyboard (PC)
 
-B pen · E eraser · I colour picker · V move · [ ] size · 0 fit · Ctrl+Z undo · Ctrl+Y / Ctrl+Shift+Z redo
+B pen · E eraser · I colour picker · V move · O object view · [ ] size · 0 fit · Ctrl+Z undo · Ctrl+Y / Ctrl+Shift+Z redo
 
 ## Developing
 

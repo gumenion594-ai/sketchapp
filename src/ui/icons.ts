@@ -8,6 +8,7 @@ export const icons = {
   undo: P('<path d="M9 14L4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/>'),
   redo: P('<path d="M15 14l5-5-5-5"/><path d="M20 9H9.5a5.5 5.5 0 0 0 0 11H13"/>'),
   exportView: P('<rect x="4" y="6" width="16" height="12" rx="1.5"/><path d="M2 9V4h5M22 9V4h-5M2 15v5h5M22 15v5h-5"/>'),
+  objectView: P('<path d="M3 8V4h4M21 8V4h-4M3 16v4h4M21 16v4h-4"/><path d="M8 15.5c1.5-4 3-6 4.5-6s1 3.5 3.5 3.5"/>'),
   export: P('<path d="M12 15V3M7 8l5-5 5 5"/><path d="M5 13v6a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-6"/>'),
   pen: P('<path d="M4 20l1.5-5L16 4.5a2.1 2.1 0 0 1 3 3L8.5 18z"/><path d="M14 6.5l3 3"/>'),
   pencil: P('<path d="M4 20l1.5-5L16 4.5a2.1 2.1 0 0 1 3 3L8.5 18z"/><path d="M5.5 15l3 3"/>'),
