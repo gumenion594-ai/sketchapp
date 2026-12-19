@@ -53,7 +53,7 @@ export const icons = {
   restore: P('<path d="M4 12a8 8 0 1 0 2.4-5.7L4 8.5"/><path d="M4 4v4.5h4.5"/>'),
   fit: P('<path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/>'),
   check: P('<path d="M5 12l5 5 9-10"/>'),
-  lock: P('<rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/>'),
+  lock: P('<path d="M7.5 10.5V7.5a4.5 4.5 0 0 1 9 0v3"/><rect x="4.5" y="10.5" width="15" height="11" rx="2.5"/><path d="M12 15v2.5"/><circle cx="12" cy="14.6" r="0.9" fill="currentColor"/>'),
   ref: P('<circle cx="10.5" cy="10.5" r="6"/><path d="M15 15l5 5"/>'),
 };
 

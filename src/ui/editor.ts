@@ -1441,14 +1441,16 @@ export class Editor {
     });
     const preview = this.previewEl(o);
     const tags: HTMLElement[] = [];
-    if (o.locked) tags.push(h('span', { class: 'row-tag ref', html: icons.lock, title: 'Locked' }));
+    if (o.locked) tags.push(h('span', { class: 'row-tag lock', html: icons.lock, title: 'Locked' }));
     if (o.reference) tags.push(h('span', { class: 'row-tag ref', html: icons.ref, title: 'Reference: not exported' }));
     if (this.solo && this.solo.has(o.id) && [...this.solo][this.solo.size - 1] === o.id) tags.push(h('span', { class: 'row-tag solo' }, 'Solo'));
     const name = h('span', { class: 'row-name' }, o.name);
     const row = h('div', {
       class: 'obj-row' + (selected ? ' selected' : '') + (!o.visible || hiddenByParent ? ' hidden' : ''),
       style: { paddingLeft: 4 + depth * 14 + 'px' },
+      'data-id': o.id,
       onclick: () => {
+        if (this.rowDragJustEnded) { this.rowDragJustEnded = false; return; }
         if (this.selectedId === o.id) { this.renameObj(o); return; }
         this.dropFloating();
         this.finishPoints();
@@ -1457,7 +1459,153 @@ export class Editor {
         this.renderPanel(); this.requestRender();
       },
     }, eye, caret, h('span', { class: 'row-type', html: typeIcon }), name, ...tags, preview);
+    if (o.type !== 'canvas') row.addEventListener('pointerdown', (e) => this.rowPointerDown(e, o, row));
     return row;
+  }
+
+  // ---------- drag to reorder in the objects panel ----------
+  // Finger: press and hold (~350 ms) without moving, then drag. Mouse or pen: just drag.
+  // Dropping on the top or bottom part of a row puts the object before or after it;
+  // the middle of a row that can hold children puts it inside (last, like “Put inside”).
+  private rowDrag: {
+    obj: Obj; pointerId: number; ghost: HTMLElement; line: HTMLElement;
+    target: { parent: Obj; index: number; inside: Obj | null } | null; offY: number; scrollT: number; lastY: number;
+  } | null = null;
+  private rowDragJustEnded = false;
+
+  private rowPointerDown(e: PointerEvent, o: Obj, row: HTMLElement) {
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    if (this.rowDrag) return;
+    const sx = e.clientX, sy = e.clientY;
+    const touch = e.pointerType === 'touch';
+    let started = false;
+    let holdT = 0;
+    const cleanup = () => {
+      clearTimeout(holdT);
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
+    };
+    const begin = () => {
+      started = true;
+      if (navigator.vibrate) try { navigator.vibrate(15); } catch { /* not supported */ }
+      this.startRowDrag(o, row, e.pointerId, sy);
+    };
+    const onMove = (ev: PointerEvent) => {
+      if (ev.pointerId !== e.pointerId) return;
+      if (started) { this.moveRowDrag(ev.clientY); return; }
+      const moved = Math.hypot(ev.clientX - sx, ev.clientY - sy);
+      if (touch) { if (moved > 10) cleanup(); }          // finger moved before the hold: it's a scroll
+      else if (moved > 6) { begin(); this.moveRowDrag(ev.clientY); }
+    };
+    const onUp = (ev: PointerEvent) => {
+      if (ev.pointerId !== e.pointerId) return;
+      cleanup();
+      if (started) this.endRowDrag(ev.type === 'pointercancel');
+    };
+    if (touch) holdT = window.setTimeout(begin, 350);
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onUp);
+  }
+
+  private startRowDrag(o: Obj, row: HTMLElement, pointerId: number, y: number) {
+    const r = row.getBoundingClientRect();
+    const ghost = row.cloneNode(true) as HTMLElement;
+    ghost.classList.add('row-ghost');
+    Object.assign(ghost.style, { left: r.left + 'px', top: r.top + 'px', width: r.width + 'px' });
+    document.body.append(ghost);
+    row.classList.add('dragging');
+    const line = h('div', { class: 'row-drop-line' });
+    document.body.append(line);
+    this.panelList.classList.add('row-dragging');
+    this.rowDrag = { obj: o, pointerId, ghost, line, target: null, offY: y - r.top, scrollT: 0, lastY: y };
+    // keep the list from scrolling under the finger while dragging
+    this.panelList.addEventListener('touchmove', this.blockTouchScroll, { passive: false });
+    const tick = () => {
+      const d = this.rowDrag; if (!d) return;
+      const lr = this.panelList.getBoundingClientRect();
+      const edge = 36;
+      let v = 0;
+      if (d.lastY < lr.top + edge) v = -Math.ceil((lr.top + edge - d.lastY) / 4);
+      else if (d.lastY > lr.bottom - edge) v = Math.ceil((d.lastY - (lr.bottom - edge)) / 4);
+      if (v) { this.panelList.scrollTop += v; this.moveRowDrag(d.lastY); }
+      d.scrollT = requestAnimationFrame(tick);
+    };
+    this.rowDrag.scrollT = requestAnimationFrame(tick);
+    this.moveRowDrag(y);
+  }
+
+  private blockTouchScroll = (ev: TouchEvent) => { if (this.rowDrag) ev.preventDefault(); };
+
+  private moveRowDrag(y: number) {
+    const d = this.rowDrag; if (!d) return;
+    d.lastY = y;
+    d.ghost.style.top = (y - d.offY) + 'px';
+    d.target = null;
+    d.line.style.display = 'none';
+    this.panelList.querySelectorAll('.obj-row.drop-inside').forEach((el) => el.classList.remove('drop-inside'));
+    const rows = [...this.panelList.querySelectorAll<HTMLElement>('.obj-row')];
+    const lr = this.panelList.getBoundingClientRect();
+    if (y < lr.top - 20 || y > lr.bottom + 20) return;
+    // the row under the finger (or the closest one)
+    let best: HTMLElement | null = null, bestD = Infinity;
+    for (const el of rows) {
+      const r = el.getBoundingClientRect();
+      const dd = y < r.top ? r.top - y : y > r.bottom ? y - r.bottom : 0;
+      if (dd < bestD) { bestD = dd; best = el; }
+    }
+    if (!best) return;
+    const over = findObj(this.root, best.dataset.id || '');
+    if (!over) return;
+    // can't drop an object into itself or anything inside it
+    let inSelf = false;
+    walk(d.obj, (c) => { if (c.id === over.id) inSelf = true; });
+    if (inSelf) return;
+    const r = best.getBoundingClientRect();
+    const f = (y - r.top) / r.height;
+    const container = canHaveChildren(over);
+    let parent: Obj, index: number, inside: Obj | null = null, lineY: number, lineX = r.left;
+    if (over.type === 'canvas' || (container && f > 0.3 && f < 0.7)) {
+      // inside, as the last child (drawn on top inside it), like “Put inside”
+      inside = over; parent = over; index = over.children.length;
+      best.classList.add('drop-inside');
+    } else {
+      parent = findParent(this.root, over.id)!;
+      const i = parent.children.indexOf(over);
+      const after = f >= 0.5;
+      index = after ? i + 1 : i;
+      lineY = after ? r.bottom : r.top;
+      const indent = parseFloat(best.style.paddingLeft || '0');
+      lineX = r.left + indent + 20;
+      Object.assign(d.line.style, { display: 'block', top: lineY - 1 + 'px', left: lineX + 'px', width: (r.right - lineX - 4) + 'px' });
+    }
+    d.target = { parent, index, inside };
+  }
+
+  private endRowDrag(cancel: boolean) {
+    const d = this.rowDrag; if (!d) return;
+    this.rowDrag = null;
+    cancelAnimationFrame(d.scrollT);
+    d.ghost.remove(); d.line.remove();
+    this.panelList.classList.remove('row-dragging');
+    this.panelList.removeEventListener('touchmove', this.blockTouchScroll);
+    this.rowDragJustEnded = true;
+    setTimeout(() => { this.rowDragJustEnded = false; }, 400);
+    const t = d.target;
+    if (cancel || !t) { this.renderPanel(); return; }
+    const o = d.obj;
+    const from = findParent(this.root, o.id)!;
+    const fi = from.children.indexOf(o);
+    let ti = t.index;
+    if (from === t.parent && fi < ti) ti--;            // removing it first shifts later indexes
+    if (from === t.parent && fi === ti) { this.renderPanel(); return; }
+    this.selectedId = o.id;
+    this.change(t.inside ? 'Put inside' : 'Reorder', () => {
+      from.children.splice(fi, 1);
+      t.parent.children.splice(ti, 0, o);
+      if (t.inside) t.inside.collapsed = false;
+    });
   }
 
   private previewEl(o: Obj): HTMLElement {

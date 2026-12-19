@@ -1,7 +1,7 @@
 // Pens and the eraser. Every brush is deterministic: the same points and pressures
 // always give the same pixels (the pencil grain is a fixed pattern in document space).
 
-import { TileLayer, TILE, Ctx2D } from './tiles';
+import { TileLayer, TILE } from './tiles';
 
 export type PenKind = 'pen' | 'pencil' | 'inker' | 'highlighter';
 
@@ -27,38 +27,67 @@ export interface StrokeTarget {
 }
 
 // ---- deterministic pencil grain ----
-const grainCache = new Map<string, CanvasPattern>();
-let grainBase: Uint8ClampedArray | null = null;
-const GRAIN = 128;
+// The pencil works like graphite on paper. The paper has a grain (high points and
+// valleys). Light pressure only catches the high points; harder pressure reaches into
+// the valleys, and full pressure covers everything. Within one stroke the coverage of a
+// pixel is the most it has received (not a sum), so a stroke doesn't darken itself where
+// its dabs overlap. Two grain tables with coprime sizes are mixed so the texture does
+// not visibly repeat. All values come from fixed seeds: same input, same pixels.
 
-function grainNoise(): Uint8ClampedArray {
-  if (grainBase) return grainBase;
-  // xorshift32 with a fixed seed: same texture on every device, every time.
-  let s = 0x9e3779b9;
+const PAPER_N = 509;   // paper tooth, fixed in document space
+const SPECK_N = 383;   // graphite speckle, shifted per stroke so repeated passes fill gaps
+
+function makeGrain(n: number, seed: number, blur: number): Float32Array {
+  let s = seed >>> 0 || 1;
   const rnd = () => { s ^= s << 13; s >>>= 0; s ^= s >> 17; s ^= s << 5; s >>>= 0; return s / 4294967296; };
-  const a = new Uint8ClampedArray(GRAIN * GRAIN);
-  for (let i = 0; i < a.length; i++) {
-    const r = rnd();
-    a[i] = r < 0.18 ? 0 : Math.round(90 + 165 * Math.pow(r, 0.7));
+  const raw = new Float32Array(n * n);
+  for (let i = 0; i < raw.length; i++) raw[i] = rnd();
+  if (blur <= 0) return raw;
+  // light wrap-around box blur gives fibres a little body instead of single-pixel salt
+  const out = new Float32Array(n * n);
+  for (let y = 0; y < n; y++) {
+    for (let x = 0; x < n; x++) {
+      let sum = 0, c = 0;
+      for (let dy = -blur; dy <= blur; dy++) {
+        const yy = ((y + dy) % n + n) % n;
+        for (let dx = -blur; dx <= blur; dx++) {
+          const xx = ((x + dx) % n + n) % n;
+          sum += raw[yy * n + xx]; c++;
+        }
+      }
+      // keep some of the fine pixel noise on top of the blurred fibres
+      out[y * n + x] = (sum / c) * 0.65 + raw[y * n + x] * 0.35;
+    }
   }
-  grainBase = a;
-  return a;
+  // stretch back to 0..1
+  let lo = Infinity, hi = -Infinity;
+  for (const v of out) { if (v < lo) lo = v; if (v > hi) hi = v; }
+  for (let i = 0; i < out.length; i++) out[i] = (out[i] - lo) / (hi - lo);
+  return out;
 }
 
-function grainPattern(ctx: Ctx2D, color: string): CanvasPattern {
-  let p = grainCache.get(color);
-  if (p) return p;
-  const c = new OffscreenCanvas(GRAIN, GRAIN);
-  const g = c.getContext('2d')!;
-  g.fillStyle = color;
-  g.fillRect(0, 0, GRAIN, GRAIN);
-  const img = g.getImageData(0, 0, GRAIN, GRAIN);
-  const n = grainNoise();
-  for (let i = 0; i < n.length; i++) img.data[i * 4 + 3] = n[i];
-  g.putImageData(img, 0, 0);
-  p = ctx.createPattern(c, 'repeat')!;
-  grainCache.set(color, p);
-  return p;
+let paperGrain: Float32Array | null = null;
+let speckGrain: Float32Array | null = null;
+
+function grainAt(x: number, y: number, sx: number, sy: number): number {
+  if (!paperGrain) paperGrain = makeGrain(PAPER_N, 0x9e3779b9, 1);
+  if (!speckGrain) speckGrain = makeGrain(SPECK_N, 0x85ebca6b, 0);
+  const px = ((x % PAPER_N) + PAPER_N) % PAPER_N, py = ((y % PAPER_N) + PAPER_N) % PAPER_N;
+  const qx = (((x + sx) % SPECK_N) + SPECK_N) % SPECK_N, qy = (((y + sy) % SPECK_N) + SPECK_N) % SPECK_N;
+  return paperGrain[py * PAPER_N + px] * 0.6 + speckGrain[qy * SPECK_N + qx] * 0.4;
+}
+
+const rgbCache = new Map<string, [number, number, number]>();
+function toRGB(color: string): [number, number, number] {
+  let v = rgbCache.get(color);
+  if (v) return v;
+  const c = new OffscreenCanvas(1, 1).getContext('2d')!;
+  c.fillStyle = color;
+  c.fillRect(0, 0, 1, 1);
+  const d = c.getImageData(0, 0, 1, 1).data;
+  v = [d[0], d[1], d[2]];
+  rgbCache.set(color, v);
+  return v;
 }
 
 export interface Pt { x: number; y: number; p: number }
@@ -72,6 +101,10 @@ export class Stroke {
   private residual = 0;
   private touched = new Set<string>();
   private lastInput: Pt | null = null;
+  /** Pencil: per-tile coverage this stroke has laid down so far (0..255, max not sum). */
+  private cover = new Map<string, Uint8ClampedArray>();
+  /** Pencil: speckle offset for this stroke, taken from its first point (deterministic). */
+  private speck: [number, number] | null = null;
   /** Raw input points, used to straighten the stroke afterwards. */
   raw: Pt[] = [];
   /** Symmetry: extra copies of every dab, as transforms in the target's coordinates. */
@@ -136,6 +169,7 @@ export class Stroke {
   /** Clears what this (pen) stroke has painted so far. */
   reset() {
     this.buffer.clear();
+    this.cover.clear();
     this.last = null; this.smoothed = null; this.residual = 0; this.lastInput = null;
   }
 
@@ -240,14 +274,9 @@ export class Stroke {
       });
       return;
     }
+    if (this.kind === 'pencil') { this.pencilDab(x, y, r, p); return; }
     this.buffer.forRect(x - pad, y - pad, x + pad, y + pad, true, (ctx) => {
       switch (this.kind) {
-        case 'pencil':
-          ctx.globalAlpha = 0.18 + 0.4 * p;
-          ctx.fillStyle = grainPattern(ctx, this.color);
-          ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI * 2); ctx.fill();
-          ctx.globalAlpha = 1;
-          break;
         case 'highlighter': {
           ctx.fillStyle = this.color;
           const w = r * 0.55;
@@ -260,6 +289,58 @@ export class Stroke {
           ctx.fillStyle = this.color;
           ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI * 2); ctx.fill();
       }
+    });
+  }
+
+  /** One pencil dab: graphite catches the paper grain according to pressure. */
+  private pencilDab(x: number, y: number, r: number, p: number) {
+    if (!this.speck) {
+      // offset from the stroke's first point: different strokes get different speckle,
+      // so going over an area again fills in more of it; same stroke, same result
+      const h = Math.imul((Math.round(x) * 73856093) ^ (Math.round(y) * 19349663), 0x27d4eb2d) >>> 0;
+      this.speck = [h % SPECK_N, (h >>> 9) % SPECK_N];
+    }
+    const [sx, sy] = this.speck;
+    const [cr, cg, cb] = toRGB(this.color);
+    // how deep into the grain this pressure reaches: light ≈ only the high points,
+    // full pressure covers all of it
+    const level = 0.15 + 0.88 * Math.pow(p, 0.8);
+    const soft = 0.22;                       // softness of the grain threshold
+    const density = 0.55 + 0.37 * p;         // slightly see-through, darker with pressure
+    const x0 = Math.floor(x - r - 1), x1 = Math.ceil(x + r + 1);
+    const y0 = Math.floor(y - r - 1), y1 = Math.ceil(y + r + 1);
+    this.buffer.forRect(x0, y0, x1, y1, true, (ctx, tx, ty, key) => {
+      let cov = this.cover.get(key);
+      if (!cov) { cov = new Uint8ClampedArray(TILE * TILE); this.cover.set(key, cov); }
+      const ox = tx * TILE, oy = ty * TILE;
+      const lx0 = Math.max(x0, ox), lx1 = Math.min(x1, ox + TILE - 1);
+      const ly0 = Math.max(y0, oy), ly1 = Math.min(y1, oy + TILE - 1);
+      if (lx1 < lx0 || ly1 < ly0) return;
+      const w = lx1 - lx0 + 1, hgt = ly1 - ly0 + 1;
+      const img = new ImageData(w, hgt);
+      const d = img.data;
+      let changed = false;
+      for (let py = ly0; py <= ly1; py++) {
+        const dy = py + 0.5 - y;
+        for (let px = lx0; px <= lx1; px++) {
+          const ci = (py - oy) * TILE + (px - ox);
+          const dx = px + 0.5 - x;
+          const dist = Math.sqrt(dx * dx + dy * dy);
+          const edge = r + 0.5 - dist;           // anti-aliased round tip
+          let a = cov[ci];
+          if (edge > 0) {
+            const g = grainAt(px, py, sx, sy);   // 0 = valley, 1 = high point
+            let t = (level - (1 - g)) / soft + 0.5;
+            t = t < 0 ? 0 : t > 1 ? 1 : t;
+            t = t * t * (3 - 2 * t);
+            const na = 255 * t * density * (edge < 1 ? edge : 1);
+            if (na > a) { a = na; cov[ci] = na; changed = true; }
+          }
+          const o = ((py - ly0) * w + (px - lx0)) * 4;
+          d[o] = cr; d[o + 1] = cg; d[o + 2] = cb; d[o + 3] = a;
+        }
+      }
+      if (changed) ctx.putImageData(img, lx0 - ox, ly0 - oy);
     });
   }
 

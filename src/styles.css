@@ -174,6 +174,7 @@ input, select { font: inherit; color: inherit; }
 .row-prev.none { visibility: hidden; }
 .row-tag { flex: none; font-size: 10px; font-weight: 700; padding: 2px 6px; border-radius: 6px; margin-right: 4px; }
 .row-tag.ref { width: 22px; height: 18px; padding: 2px 4px; color: var(--accent); }
+.row-tag.lock { width: 18px; height: 18px; padding: 0; color: #e8eaf0; }
 .row-tag.solo { background: #4a3c12; color: #FFD24C; }
 .obj-actions { display: flex; justify-content: space-between; padding: 6px; border-top: 1px solid var(--line2); }
 .oa-btn { width: 32px; height: 32px; padding: 7px; border-radius: 8px; color: #D6D8DD; }
@@ -244,3 +245,11 @@ input, select { font: inherit; color: inherit; }
   .lib-side { width: 200px; }
   .dt-name { max-width: 120px; }
 }
+
+/* drag to reorder objects */
+.obj-row { touch-action: pan-y; -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
+.obj-row.dragging { opacity: 0.35; }
+.obj-row.drop-inside { background: var(--accent-bg); box-shadow: inset 0 0 0 2px var(--accent); }
+.row-ghost { position: fixed; z-index: 1000; pointer-events: none; background: #2b2e36; box-shadow: 0 8px 24px rgba(0,0,0,0.45); opacity: 0.95; }
+.row-drop-line { position: fixed; z-index: 1001; height: 3px; border-radius: 2px; background: var(--accent); pointer-events: none; display: none; }
+.obj-list.row-dragging { touch-action: none; }

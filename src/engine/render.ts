@@ -194,13 +194,23 @@ class Pass {
     const scale = Math.hypot(mm.a, mm.b) || 1;
     const ov = scale > 1.01 || scale < 0.99 ? Math.min(1, 0.5 / scale) : 0;
     ctx.imageSmoothingEnabled = scale < 2;
+    // Without rotation, snap every tile's edges to whole output pixels: neighbouring
+    // tiles then meet exactly, with no gap and no overlap. (An overlap is drawn twice,
+    // which shows as a darker line through see-through strokes like the pencil.)
+    const straight = Math.abs(mm.b) < 1e-9 && Math.abs(mm.c) < 1e-9;
+    if (straight) { ctx.save(); ctx.setTransform(1, 0, 0, 1, 0, 0); }
     for (const [k, t] of layer.tiles) {
       const [tx, ty] = parseKey(k);
       const px = tx * TILE, py = ty * TILE;
       if (px < x0 || py < y0 || px > x1 || py > y1) continue;
-      if (ov) ctx.drawImage(t, px, py, TILE + ov, TILE + ov);
+      if (straight) {
+        const X0 = Math.round(mm.a * px + mm.e), X1 = Math.round(mm.a * (px + TILE) + mm.e);
+        const Y0 = Math.round(mm.d * py + mm.f), Y1 = Math.round(mm.d * (py + TILE) + mm.f);
+        ctx.drawImage(t, X0, Y0, X1 - X0, Y1 - Y0);
+      } else if (ov) ctx.drawImage(t, px, py, TILE + ov, TILE + ov);
       else ctx.drawImage(t, px, py);
     }
+    if (straight) ctx.restore();
   }
 }
 
