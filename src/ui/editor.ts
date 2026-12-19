@@ -4,22 +4,26 @@ import {
   Obj, DocMeta, DocData, BLEND_NAMES, Blend, makeObj, findObj, findParent, cloneObj, walk, canHaveChildren,
 } from '../model/types';
 import { TileLayer, TILE, copyTile, tileIsEmpty, parseKey, makeTile, TileCanvas } from '../engine/tiles';
-import { Stroke, PenKind, PenSettings, PEN_INFO, ERASER_DEFAULTS, Pt } from '../engine/brushes';
+import { Stroke, PenSettings, BrushDef, BUILTIN_BRUSHES, ERASER, Pt, onTipLoaded, preloadTips } from '../engine/brushes';
+import { brushEditor, allBrushes } from './brushEditor';
 import { floodMask, paintMask, FillPaint } from '../engine/fill';
 import { Renderer, RenderEnv, workRect, renderExport, renderExportArea, sampleColor } from '../engine/render';
 import { History } from '../engine/history';
 import { store, TileRecord } from '../store/db';
 import { h, toast, popover, menuList, prompt, dialog } from './dom';
-import { icon, icons } from './icons';
+import { icon, icons, typeIcon } from './icons';
 import { colorMenu, pushRecent } from './colorMenu';
+import { slider, toggle } from './controls';
 
 type Tool = 'pen' | 'eraser' | 'picker' | 'move' | 'lasso' | 'shape' | 'fill';
 type ShapeKind = 'circle' | 'ellipse' | 'square' | 'line' | 'points';
 
 interface Settings {
   tool: Tool;
-  pen: PenKind;
-  pens: Record<PenKind, PenSettings>;
+  /** Id of the current brush (built-in or custom). */
+  pen: string;
+  /** Size, opacity and smoothing per brush id. */
+  pens: Record<string, PenSettings>;
   eraser: PenSettings;
   color: string;
   shape: ShapeKind;
@@ -28,6 +32,8 @@ interface Settings {
   fill: { mode: 'color' | 'gradient'; color2: string; tolerance: number; grow: number };
   symmetry: { mode: 'off' | 'line' | 'radial'; angle: number; count: number };
   perspective: { mode: 0 | 1 | 2 | 3 };
+  /** Shadow and light pen tint, per brush id. */
+  tints: Record<string, { on: boolean; amount: number }>;
 }
 
 /** The working area reaches 70% of the canvas size past each edge. Fixed. */
@@ -36,14 +42,15 @@ const WORK_MARGIN = 0.7;
 const SETTINGS_KEY = 'sketchapp.toolSettings';
 
 function loadSettings(): Settings {
-  const pens = Object.fromEntries(Object.entries(PEN_INFO).map(([k, v]) => [k, { ...v.defaults }])) as Record<PenKind, PenSettings>;
+  const pens: Record<string, PenSettings> = Object.fromEntries(BUILTIN_BRUSHES.map((b) => [b.id, { ...b.defaults }]));
   const def: Settings = {
-    tool: 'pen', pen: 'pen', pens, eraser: { ...ERASER_DEFAULTS }, color: '#1d1d1f',
+    tool: 'pen', pen: 'pen', pens, eraser: { ...ERASER.defaults }, color: '#1d1d1f',
     shape: 'circle', pointsSmooth: 0.5,
     straighten: { on: false, snapAngle: true, leaveCurves: false, taper: false },
     fill: { mode: 'color', color2: '#ffffff', tolerance: 24, grow: 1 },
     symmetry: { mode: 'off', angle: 90, count: 6 },
     perspective: { mode: 0 },
+    tints: {},
   };
   try {
     const s = JSON.parse(localStorage.getItem(SETTINGS_KEY) || 'null');
@@ -51,6 +58,7 @@ function loadSettings(): Settings {
       ...def, ...s, pens: { ...pens, ...(s.pens || {}) },
       straighten: { ...def.straighten, ...(s.straighten || {}) }, fill: { ...def.fill, ...(s.fill || {}) },
       symmetry: { ...def.symmetry, ...(s.symmetry || {}) }, perspective: { ...def.perspective, ...(s.perspective || {}) },
+      tints: { ...(s.tints || {}) },
       tool: ['move', 'lasso', 'picker'].includes(s.tool) ? 'pen' : (s.tool || 'pen'),
     };
   } catch { /* ignore */ }
@@ -111,7 +119,10 @@ export class Editor {
     this.selectedId = firstDrawing?.id ?? this.root.id;
     walk(this.root, (o) => { if (o.type === 'drawing' && !this.layers.has(o.id)) this.layers.set(o.id, new TileLayer()); });
     this.history = new History(100, () => this.updateUndoButtons());
+    preloadTips(allBrushes());
+    this.stopTips = onTipLoaded(() => { this.requestRender(); this.refreshTools?.(); });
   }
+  private stopTips: () => void;
 
   margin: number;
   symCenter: { x: number; y: number };
@@ -264,6 +275,8 @@ export class Editor {
     // objects panel
     this.paramBox = h('div', { class: 'params' });
     this.panelList = h('div', { class: 'obj-list' });
+    // while a row is being dragged, the list must not scroll under the finger
+    this.panelList.addEventListener('touchmove', (e) => { if (this.rowDrag) e.preventDefault(); }, { passive: false });
     const actions = h('div', { class: 'obj-actions' },
       h('button', { class: 'oa-btn', title: 'Add object', html: icons.plus, onclick: (e: Event) => this.addMenu(e.currentTarget as HTMLElement) }),
       h('button', { class: 'oa-btn', title: 'Duplicate', html: icons.duplicate, onclick: () => this.duplicateSelected() }),
@@ -574,7 +587,7 @@ export class Editor {
   private refreshTools() {
     const t = this.settings.tool;
     for (const [k, b] of Object.entries(this.toolBtns)) if (k !== 'objectView') b.classList.toggle('active', k === t);
-    this.toolBtns.pen.innerHTML = icons[this.settings.pen];
+    this.toolBtns.pen.innerHTML = (icons as Record<string, string>)[this.brush().icon] ?? icons.brush;
     const caret = '<svg class="caret" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round"><path d="M6 9l6 6 6-6"/></svg>';
     this.shapeBtn.innerHTML = icons[this.settings.shape] + caret + (this.settings.straighten.on ? '<span class="tb-dot" title="Straighten every stroke is on"></span>' : '');
     this.symBtn.classList.toggle('on', this.settings.symmetry.mode !== 'off');
@@ -584,35 +597,79 @@ export class Editor {
     this.stage.style.cursor = t === 'move' ? 'move' : t === 'picker' || t === 'fill' ? 'copy' : 'crosshair';
   }
 
+  /** The current brush definition. */
+  brush(): BrushDef {
+    return allBrushes().find((b) => b.id === this.settings.pen) ?? BUILTIN_BRUSHES[0];
+  }
+
+  penSettings(def = this.brush()): PenSettings {
+    let s = this.settings.pens[def.id];
+    if (!s) { s = { ...def.defaults }; this.settings.pens[def.id] = s; }
+    return s;
+  }
+
   private penMenu(anchor: HTMLElement) {
     const box = h('div', { class: 'pen-menu' });
+    let close = () => {};
+    const item = (b: BrushDef) => {
+      const row = h('div', { class: 'pm-row' },
+        h('button', {
+          class: 'pm-item' + (b.id === this.settings.pen ? ' active' : ''),
+          onclick: () => { this.settings.pen = b.id; this.saveSettings(); this.refreshTools(); draw(); },
+        }, h('span', { class: 'ic', html: (icons as Record<string, string>)[b.icon] ?? icons.brush }), h('span', { class: 'pm-name' }, b.name), h('span', { class: 'pm-desc' }, b.desc)),
+        h('button', { class: 'pm-edit', title: b.custom ? 'Edit brush' : 'Make an editable copy', html: b.custom ? icons.edit : icons.duplicate,
+          onclick: () => { close(); this.openBrushEditor(b.custom ? b : null, b); } }));
+      return row;
+    };
     const draw = () => {
-      const kind = this.settings.pen;
-      const s = this.settings.pens[kind];
+      const all = allBrushes();
+      const custom = all.filter((b) => b.custom);
       box.replaceChildren(
-        h('div', { class: 'pm-list' }, ...(Object.keys(PEN_INFO) as PenKind[]).map((k) =>
-          h('button', {
-            class: 'pm-item' + (k === kind ? ' active' : ''),
-            onclick: () => { this.settings.pen = k; this.saveSettings(); this.refreshTools(); draw(); },
-          }, h('span', { class: 'ic', html: icons[k] }), h('span', { class: 'pm-name' }, PEN_INFO[k].name), h('span', { class: 'pm-desc' }, PEN_INFO[k].desc)))),
+        h('div', { class: 'menu-head' }, 'Pens'),
+        h('div', { class: 'pm-list' }, ...BUILTIN_BRUSHES.slice(0, 12).map(item)),
+        h('div', { class: 'menu-head' }, 'Downloaded brushes'),
+        h('div', { class: 'pm-list' }, ...BUILTIN_BRUSHES.slice(12).map(item)),
+        h('div', { class: 'menu-head' }, 'Custom brushes'),
+        custom.length ? h('div', { class: 'pm-list' }, ...custom.map(item)) : h('p', { class: 'pm-note' }, 'None yet. Make one from scratch, copy a pen with its copy button, or import a brush file (.sketchbrush, GIMP .gbr) or a tip image.'),
+        h('button', { class: 'btn small full', onclick: () => { close(); this.openBrushEditor(null); } }, h('span', { class: 'ic', html: icons.plus }), 'New custom brush'),
       );
-      void s;
     };
     draw();
-    popover(anchor, box, 'right');
+    close = popover(anchor, box, 'right');
+  }
+
+  private openBrushEditor(def: BrushDef | null, copyFrom?: BrushDef) {
+    brushEditor(def, copyFrom ?? null, this.settings.color, (saved) => {
+      if (saved) { this.settings.pen = saved.id; if (!this.settings.pens[saved.id]) this.settings.pens[saved.id] = { ...saved.defaults }; }
+      else if (!allBrushes().some((b) => b.id === this.settings.pen)) this.settings.pen = 'pen';
+      this.saveSettings(); this.refreshTools();
+    });
   }
 
   private penEditMenu(anchor: HTMLElement) {
-    const kind = this.settings.pen;
-    const s = this.settings.pens[kind];
+    const def = this.brush();
+    const s = this.penSettings(def);
+    let close = () => {};
     const box = h('div', { class: 'pen-menu' },
-      h('div', { class: 'pm-title' }, h('span', { class: 'ic', html: icons[kind] }), PEN_INFO[kind].name + ' settings'),
-      slider('Size', s.size, 1, 200, 1, (v) => { s.size = v; this.saveSettings(); }, (v) => v + ' px'),
-      slider('Opacity', Math.round(s.opacity * 100), 1, 100, 1, (v) => { s.opacity = v / 100; this.saveSettings(); }, (v) => v + '%'),
+      h('div', { class: 'pm-title' }, h('span', { class: 'ic', html: (icons as Record<string, string>)[def.icon] ?? icons.brush }), def.name + ' settings'),
+      slider('Size', s.size, 1, 300, 1, (v) => { s.size = v; this.saveSettings(); }, (v) => v + ' px'),
+      slider(def.mode === 'shade' || def.mode === 'light' ? 'Strength' : 'Opacity', Math.round(s.opacity * 100), 1, 100, 1, (v) => { s.opacity = v / 100; this.saveSettings(); }, (v) => v + '%'),
       slider('Smoothing', Math.round(s.smoothing * 100), 0, 100, 1, (v) => { s.smoothing = v / 100; this.saveSettings(); }, (v) => v + '%'),
-      h('button', { class: 'btn small', onclick: () => { Object.assign(s, PEN_INFO[kind].defaults); this.saveSettings(); (document.querySelector('.popover') as any)?._close?.(); toast('Pen reset'); } }, 'Reset to default'),
     );
-    popover(anchor, box, 'right');
+    if ((def.mode === 'shade' || def.mode === 'light') && !def.custom) {
+      const tint = this.settings.tints[def.id] ?? (this.settings.tints[def.id] = { on: false, amount: def.tintAmount });
+      box.append(
+        toggle('Tint with the current colour', tint.on, (v) => { tint.on = v; this.saveSettings(); }),
+        slider('Tint amount', Math.round(tint.amount * 100), 0, 100, 1, (v) => { tint.amount = v / 100; this.saveSettings(); }, (v) => v + '%'),
+      );
+    }
+    box.append(
+      h('div', { class: 'pm-btns' },
+        h('button', { class: 'btn small', onclick: () => { Object.assign(s, def.defaults); this.saveSettings(); close(); toast('Pen reset'); } }, 'Reset'),
+        h('button', { class: 'btn small', onclick: () => { close(); this.openBrushEditor(def.custom ? def : null, def); } }, def.custom ? 'Edit brush…' : 'Copy to custom…')),
+    );
+    if (def.credit) box.append(h('p', { class: 'pm-note' }, def.credit));
+    close = popover(anchor, box, 'right');
   }
 
   private shapeMenu(anchor: HTMLElement) {
@@ -780,7 +837,7 @@ export class Editor {
   }
 
   private bumpSize(dir: number) {
-    const s = this.settings.tool === 'eraser' ? this.settings.eraser : this.settings.pens[this.settings.pen];
+    const s = this.settings.tool === 'eraser' ? this.settings.eraser : this.penSettings();
     s.size = Math.max(1, Math.min(300, Math.round(s.size * (dir > 0 ? 1.2 : 1 / 1.2)) + (dir > 0 ? 1 : 0)));
     this.saveSettings();
     toast('Size ' + s.size + ' px');
@@ -874,14 +931,52 @@ export class Editor {
   private newStroke(o: Obj, erase: boolean) {
     const layer = this.layerFor(o);
     const before = new Map<string, TileCanvas | null>();
+    let def = erase ? ERASER : this.brush();
+    const tint = this.settings.tints[def.id];
+    if (!def.custom && tint) def = { ...def, tint: tint.on, tintAmount: tint.amount };
     const stroke = new Stroke(
-      erase ? 'eraser' : this.settings.pen,
-      erase ? { ...this.settings.eraser } : { ...this.settings.pens[this.settings.pen] },
+      def,
+      erase ? { ...this.settings.eraser } : { ...this.penSettings(def) },
       this.settings.color,
-      { layer, beforeTouch: (key, existed) => { if (!before.has(key)) before.set(key, existed ? copyTile(layer.tiles.get(key)!) : null); } },
+      {
+        layer, beforeTouch: (key, existed) => { if (!before.has(key)) before.set(key, existed ? copyTile(layer.tiles.get(key)!) : null); },
+        sample: def.mode === 'shade' || def.mode === 'light' ? this.belowSampler(o) : undefined,
+      },
     );
     stroke.mirrors = this.mirrorsFor(o);
     return { stroke, before };
+  }
+
+  /** Snapshot of the picture (visible part of the working area) for the shadow and light pens. */
+  private belowSampler(o: Obj): (x: number, y: number, r: number) => [number, number, number] | null {
+    const env = this.envNoStroke();
+    const wr = workRect(env);
+    const r = this.stage.getBoundingClientRect();
+    const inv = this.view.inverse();
+    const pts = [[0, 0], [r.width, 0], [0, r.height], [r.width, r.height]].map(([x, y]) => new DOMPoint(x, y).matrixTransform(inv));
+    const x0 = Math.max(wr.x, Math.floor(Math.min(...pts.map((p) => p.x)))), y0 = Math.max(wr.y, Math.floor(Math.min(...pts.map((p) => p.y))));
+    const x1 = Math.min(wr.x + wr.w, Math.ceil(Math.max(...pts.map((p) => p.x)))), y1 = Math.min(wr.y + wr.h, Math.ceil(Math.max(...pts.map((p) => p.y))));
+    if (x1 <= x0 || y1 <= y0) return () => null;
+    const sc = Math.min(1, Math.sqrt(4e6 / ((x1 - x0) * (y1 - y0))));
+    const w = Math.max(1, Math.round((x1 - x0) * sc)), hh = Math.max(1, Math.round((y1 - y0) * sc));
+    const c = new OffscreenCanvas(w, hh);
+    const ctx = c.getContext('2d', { willReadFrequently: true })!;
+    new Renderer().render(ctx, new DOMMatrix().scale(sc, sc).translate(-x0, -y0), w, hh, this.root,
+      { ...env, exporting: false, clipToCanvas: false, stroke: null });
+    const d = ctx.getImageData(0, 0, w, hh).data;
+    return (lx, ly, rad) => {
+      // average over a few points inside the dab
+      const cx = (lx + o.x - x0) * sc, cy = (ly + o.y - y0) * sc, rr = Math.max(0.5, rad * sc * 0.5);
+      let rs = 0, gs = 0, bs = 0, n = 0;
+      for (const [dx, dy] of [[0, 0], [rr, 0], [-rr, 0], [0, rr], [0, -rr]]) {
+        const ix = Math.round(cx + dx), iy = Math.round(cy + dy);
+        if (ix < 0 || iy < 0 || ix >= w || iy >= hh) continue;
+        const i = (iy * w + ix) * 4;
+        if (d[i + 3] < 10) continue;
+        rs += d[i]; gs += d[i + 1]; bs += d[i + 2]; n++;
+      }
+      return n ? [rs / n, gs / n, bs / n] : null;
+    };
   }
 
   private startStroke(e: PointerEvent, erase: boolean, d: DOMPoint, shape = false): boolean {
@@ -1418,7 +1513,6 @@ export class Editor {
   }
 
   private row(o: Obj, depth: number, selected: boolean, hiddenByParent: boolean): HTMLElement {
-    const typeIcon = o.type === 'canvas' ? icons.canvas : o.type === 'drawing' ? icons.drawing : o.type === 'color' ? icons.color : icons.group;
     const eye = h('button', { class: 'row-eye' + (hiddenByParent ? ' dim' : ''), html: o.visible ? icons.eye : icons.eyeOff, title: 'Show / hide · long-press to solo' });
     let pressT = 0, longPressed = false;
     eye.addEventListener('pointerdown', (e) => {
@@ -1441,7 +1535,7 @@ export class Editor {
     });
     const preview = this.previewEl(o);
     const tags: HTMLElement[] = [];
-    if (o.locked) tags.push(h('span', { class: 'row-tag ref', html: icons.lock, title: 'Locked' }));
+    if (o.locked) tags.push(h('span', { class: 'row-tag lock', html: icons.lock, title: 'Locked' }));
     if (o.reference) tags.push(h('span', { class: 'row-tag ref', html: icons.ref, title: 'Reference: not exported' }));
     if (this.solo && this.solo.has(o.id) && [...this.solo][this.solo.size - 1] === o.id) tags.push(h('span', { class: 'row-tag solo' }, 'Solo'));
     const name = h('span', { class: 'row-name' }, o.name);
@@ -1456,8 +1550,104 @@ export class Editor {
         if (this.objectViewId && o.type !== 'canvas') { this.setObjectView(o.id); return; }
         this.renderPanel(); this.requestRender();
       },
-    }, eye, caret, h('span', { class: 'row-type', html: typeIcon }), name, ...tags, preview);
+    }, eye, caret, h('span', { class: 'row-type', html: typeIcon(o.type, o.color) }), name, ...tags, preview);
+    row.dataset.id = o.id;
+    this.attachRowDrag(row, o);
     return row;
+  }
+
+  // ---------- hold and drag to rearrange ----------
+  private rowDrag: { id: string; pointerId: number; ghost: HTMLElement; target: { id: string; where: 'before' | 'after' | 'inside' } | null; scrollV: number } | null = null;
+  private suppressRowClick = false;
+
+  private attachRowDrag(row: HTMLElement, o: Obj) {
+    if (o.type === 'canvas') return;
+    let timer = 0, sx = 0, sy = 0, pid = -1;
+    const cancelHold = () => { clearTimeout(timer); timer = 0; };
+    row.addEventListener('pointerdown', (e) => {
+      if ((e.target as HTMLElement).closest('.row-eye, .row-caret') || e.button > 0) return;
+      sx = e.clientX; sy = e.clientY; pid = e.pointerId;
+      cancelHold();
+      timer = window.setTimeout(() => { timer = 0; this.startRowDrag(row, o, pid, sx, sy); }, 380);
+    });
+    row.addEventListener('pointermove', (e) => {
+      if (timer && e.pointerId === pid && Math.hypot(e.clientX - sx, e.clientY - sy) > 8) cancelHold();
+    });
+    row.addEventListener('pointerup', cancelHold);
+    row.addEventListener('pointercancel', cancelHold);
+    row.addEventListener('click', (e) => { if (this.suppressRowClick) { e.stopImmediatePropagation(); e.preventDefault(); this.suppressRowClick = false; } }, true);
+  }
+
+  private startRowDrag(row: HTMLElement, o: Obj, pointerId: number, x: number, y: number) {
+    navigator.vibrate?.(15);
+    void x;
+    const r = row.getBoundingClientRect();
+    const ghost = h('div', { class: 'row-ghost', style: { width: r.width + 'px', left: r.left + 'px', top: y - r.height / 2 + 'px' } },
+      h('span', { class: 'row-type', html: typeIcon(o.type, o.color) }), h('span', { class: 'row-name' }, o.name));
+    document.body.append(ghost);
+    row.classList.add('drag-src');
+    this.rowDrag = { id: o.id, pointerId, ghost, target: null, scrollV: 0 };
+    const move = (e: PointerEvent) => { if (e.pointerId === pointerId) { e.preventDefault(); this.rowDragMove(e.clientX, e.clientY); } };
+    const up = (e: PointerEvent) => {
+      if (e.pointerId !== pointerId) return;
+      window.removeEventListener('pointermove', move);
+      window.removeEventListener('pointerup', up);
+      window.removeEventListener('pointercancel', up);
+      this.endRowDrag(e.type === 'pointerup');
+    };
+    window.addEventListener('pointermove', move, { passive: false });
+    window.addEventListener('pointerup', up);
+    window.addEventListener('pointercancel', up);
+    this.rowDragMove(x, y);
+    const tick = () => {
+      if (!this.rowDrag) return;
+      if (this.rowDrag.scrollV) this.panelList.scrollTop += this.rowDrag.scrollV;
+      requestAnimationFrame(tick);
+    };
+    requestAnimationFrame(tick);
+  }
+
+  private rowDragMove(_x: number, y: number) {
+    const d = this.rowDrag!;
+    d.ghost.style.top = y - 17 + 'px';
+    const lr = this.panelList.getBoundingClientRect();
+    d.scrollV = y < lr.top + 30 ? -6 : y > lr.bottom - 30 ? 6 : 0;
+    this.panelList.querySelectorAll('.drop-before, .drop-after, .drop-inside').forEach((el) => el.classList.remove('drop-before', 'drop-after', 'drop-inside'));
+    d.target = null;
+    const el = (document.elementsFromPoint(lr.left + lr.width / 2, y).find((e) => (e as HTMLElement).classList?.contains('obj-row')) as HTMLElement | undefined);
+    if (!el || !el.dataset.id) return;
+    const t = findObj(this.root, el.dataset.id);
+    const dragged = findObj(this.root, d.id);
+    if (!t || !dragged || t.id === d.id || findObj(dragged, t.id)) return;
+    const er = el.getBoundingClientRect();
+    const f = (y - er.top) / er.height;
+    let where: 'before' | 'after' | 'inside' = f < 0.3 ? 'before' : f > 0.7 ? 'after' : 'inside';
+    if (where === 'inside' && !canHaveChildren(t)) where = f < 0.5 ? 'before' : 'after';
+    if (t.type === 'canvas') where = 'inside';
+    d.target = { id: t.id, where };
+    el.classList.add('drop-' + where);
+  }
+
+  private endRowDrag(drop: boolean) {
+    const d = this.rowDrag!;
+    this.rowDrag = null;
+    d.ghost.remove();
+    this.suppressRowClick = true;
+    setTimeout(() => { this.suppressRowClick = false; }, 50);
+    const t = d.target;
+    if (!drop || !t) { this.renderPanel(); return; }
+    this.change('Rearrange', () => {
+      const o = findObj(this.root, d.id)!;
+      const from = findParent(this.root, o.id)!;
+      from.children.splice(from.children.indexOf(o), 1);
+      const target = findObj(this.root, t.id)!;
+      if (t.where === 'inside') { target.children.unshift(o); target.collapsed = false; }
+      else {
+        const p = findParent(this.root, target.id)!;
+        const i = p.children.indexOf(target);
+        p.children.splice(t.where === 'before' ? i : i + 1, 0, o);
+      }
+    });
   }
 
   private previewEl(o: Obj): HTMLElement {
@@ -1549,17 +1739,17 @@ export class Editor {
     };
     let close = () => {};
     const items = [
-      { label: 'Drawing', icon: icons.drawing, onclick: make('drawing', false) },
-      { label: 'Color', icon: icons.color, onclick: make('color', false) },
-      { label: 'Group', icon: icons.group, onclick: make('group', false) },
+      { label: 'Drawing', icon: typeIcon('drawing'), onclick: make('drawing', false) },
+      { label: 'Color', icon: typeIcon('color', '#4C8DFF'), onclick: make('color', false) },
+      { label: 'Group', icon: typeIcon('group'), onclick: make('group', false) },
     ];
     const box = h('div', {}, h('div', { class: 'menu-head' }, sel.type === 'canvas' || sel.type === 'group' ? `Add to “${sel.name}”` : 'Add above the selected object'), menuList(items, () => close()));
     if ((sel.type === 'drawing' || sel.type === 'color')) {
       box.append(
         h('div', { class: 'menu-head' }, `Inside “${sel.name}” (clipped to it)`),
         menuList([
-          { label: 'Drawing', icon: icons.drawing, onclick: make('drawing', true) },
-          { label: 'Color', icon: icons.color, onclick: make('color', true) },
+          { label: 'Drawing', icon: typeIcon('drawing'), onclick: make('drawing', true) },
+          { label: 'Color', icon: typeIcon('color', '#4C8DFF'), onclick: make('color', true) },
         ], () => close()),
       );
     }
@@ -1655,7 +1845,7 @@ export class Editor {
     const box = this.paramBox;
     box.replaceChildren();
     const head = h('div', { class: 'param-head' },
-      h('span', { class: 'ph-type', html: o.type === 'canvas' ? icons.canvas : o.type === 'drawing' ? icons.drawing : o.type === 'color' ? icons.color : icons.group }),
+      h('span', { class: 'ph-type', html: typeIcon(o.type, o.color) }),
       h('span', { class: 'ph-name' }, o.name),
       h('span', { class: 'ph-kind' }, o.type === 'canvas' ? 'Canvas' : o.type[0].toUpperCase() + o.type.slice(1)));
     box.append(head);
@@ -1696,11 +1886,13 @@ export class Editor {
     blend.addEventListener('change', () => this.change('Blend mode', () => { o.blend = blend.value as Blend; }));
     box.append(h('div', { class: 'param-line' }, h('span', {}, 'Blend'), blend));
 
+    const lockLine = toggle('Lock', !!o.locked, (v) => this.change(v ? 'Lock' : 'Unlock', () => { o.locked = v; }));
+    lockLine.firstElementChild!.prepend(h('span', { class: 'lock-ic' + (o.locked ? ' on' : ''), html: o.locked ? icons.lock : icons.unlock }));
     box.append(
       toggle('Visible', o.visible, (v) => this.change(v ? 'Show' : 'Hide', () => { o.visible = v; })),
       toggle('Reference (not exported)', o.reference, (v) => this.change('Reference', () => { o.reference = v; })),
       toggle('Cannot be hidden by parent', o.ignoreParentHide, (v) => this.change('Cannot be hidden by parent', () => { o.ignoreParentHide = v; })),
-      toggle('Lock', !!o.locked, (v) => this.change(v ? 'Lock' : 'Unlock', () => { o.locked = v; })),
+      lockLine,
     );
     const par = findParent(this.root, o.id);
     if (par && par.type !== 'canvas') {
@@ -1813,6 +2005,7 @@ export class Editor {
   }
 
   destroy() {
+    this.stopTips();
     window.removeEventListener('keydown', this.onKey);
     window.removeEventListener('keyup', this.onKeyUp);
     document.removeEventListener('visibilitychange', this.onVis);
@@ -1823,24 +2016,6 @@ export class Editor {
 }
 
 // ---------- small controls ----------
-function slider(label: string, value: number, min: number, max: number, step: number,
-  onInput: (v: number) => void, fmt: (v: number) => string, onCommit?: (v: number, start: number) => void): HTMLElement {
-  const val = h('span', { class: 'pv' }, fmt(value));
-  const input = h('input', { type: 'range', min, max, step, value, class: 'range' });
-  let start = value;
-  input.addEventListener('pointerdown', () => { start = +input.value; });
-  input.addEventListener('focus', () => { start = +input.value; });
-  input.addEventListener('input', () => { val.textContent = fmt(+input.value); onInput(+input.value); });
-  input.addEventListener('change', () => { onCommit?.(+input.value, start); start = +input.value; });
-  return h('div', { class: 'param-slider' }, h('div', { class: 'ps-top' }, h('span', {}, label), val), input);
-}
-
-function toggle(label: string, value: boolean, onChange: (v: boolean) => void): HTMLElement {
-  const sw = h('button', { class: 'switch' + (value ? ' on' : ''), role: 'switch', 'aria-checked': String(value) });
-  sw.addEventListener('click', () => onChange(!value));
-  return h('div', { class: 'param-line toggle' }, h('span', {}, label), sw);
-}
-
 export { icon };
 
 /** Smooth curve through points (Catmull-Rom). smooth 0 = straight segments, 1 = very round. */

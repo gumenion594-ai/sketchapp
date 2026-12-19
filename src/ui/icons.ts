@@ -53,9 +53,60 @@ export const icons = {
   restore: P('<path d="M4 12a8 8 0 1 0 2.4-5.7L4 8.5"/><path d="M4 4v4.5h4.5"/>'),
   fit: P('<path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/>'),
   check: P('<path d="M5 12l5 5 9-10"/>'),
-  lock: P('<rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/>'),
+  // a padlock: solid body, round shackle and a keyhole
+  lock: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M7.5 11V8a4.5 4.5 0 0 1 9 0v3"/><rect x="4.5" y="10.5" width="15" height="11" rx="2.5" fill="currentColor" stroke="none"/><circle cx="12" cy="15.3" r="1.7" fill="#1C1D21" stroke="none"/><path d="M12 16.5v2" stroke="#1C1D21" stroke-width="1.8"/></svg>`,
+  unlock: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M7.5 11V8a4.5 4.5 0 0 1 8.8-1.3"/><rect x="4.5" y="10.5" width="15" height="11" rx="2.5" fill="currentColor" stroke="none"/><circle cx="12" cy="15.3" r="1.7" fill="#1C1D21" stroke="none"/></svg>`,
+  // pens
+  watercolour: P('<path d="M12 3c3.2 4.2 5.5 7.3 5.5 10.2a5.5 5.5 0 0 1-11 0C6.5 10.3 8.8 7.2 12 3z"/><path d="M9.5 14.5a2.6 2.6 0 0 0 2.5 2.5" stroke-width="1.5"/>'),
+  oil: P('<path d="M14 3l4 4-6.5 6.5-4-4z"/><path d="M7.5 9.5c-2 .5-3 2-3.5 4.5-.4 2.4-1.5 4-1.5 4s4 .5 6.5-1.5c1.6-1.3 2.4-2.7 2.5-3.5"/>'),
+  smudge: P('<path d="M9 21v-7.5a1.5 1.5 0 0 1 3 0V12a1.5 1.5 0 0 1 3 0v1a1.5 1.5 0 0 1 3 0v3.5a4.5 4.5 0 0 1-4.5 4.5z"/><path d="M9 14V5a1.5 1.5 0 0 1 3 0v7"/><path d="M3 7h3M2.5 11h3.5" stroke-dasharray="1 2"/>'),
+  charcoal: P('<path d="M6 18L16.5 7.5a2.1 2.1 0 0 1 3 3L9 21H6z"/><path d="M3 21l2-1M2.5 18l2 .3" stroke-dasharray="1 1.6"/>'),
+  acrylic: P('<path d="M15 3l6 6-3 3-6-6z"/><path d="M12 6L5 13c-1.5 1.5-1.5 3.5 0 5s3.5 1.5 5 0l7-7"/><path d="M6.5 14.5l3 3M8.5 12.5l3 3" stroke-width="1.3"/>'),
+  pastel: P('<rect x="9" y="3" width="6" height="13" rx="1" transform="rotate(35 12 9.5)"/><path d="M4 21c2-1 3.5-1 5 0s3 1 5 0" stroke-dasharray="1.5 1.5"/>'),
+  shadow: P('<circle cx="12" cy="12" r="8"/><path d="M12 4a8 8 0 0 1 0 16z" fill="currentColor"/>'),
+  light: P('<circle cx="12" cy="12" r="4"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M4.9 19.1L7 17M17 7l2.1-2.1"/>'),
+  brush: P('<path d="M20 3c-4 2.5-8 6.5-10.5 10l1.5 1.5C14.5 12 18.5 8 21 4z"/><path d="M9.5 13.5c-2 0-3.5 1.5-3.5 3.5 0 1.5-1 2.5-3 3 3 1.5 7.5 1 8-3 .1-1.2-.4-2.6-1.5-3.5z"/>'),
+  import: P('<path d="M12 3v12M7 10l5 5 5-5"/><path d="M5 15v4a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-4"/>'),
+  edit: P('<path d="M4 20h4L19 9a2.8 2.8 0 0 0-4-4L4 16z"/>'),
+  docCanvas: P('<rect x="3" y="5" width="18" height="14" rx="1.5"/>'),
   ref: P('<circle cx="10.5" cy="10.5" r="6"/><path d="M15 15l5 5"/>'),
 };
+
+/** Object-type symbols from the design doc's object table. */
+const F = (d: string) => `<svg viewBox="0 0 24 24" fill="currentColor" stroke="none">${d}</svg>`;
+export const typeSymbols: Record<string, string> = {
+  canvas: `<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="7.5" fill="#fff"/></svg>`, // filled circle, white like a new canvas
+  group: F('<circle cx="12" cy="12" r="7.5"/>'),                     // filled circle (same as Canvas)
+  drawing: P('<path d="M20.5 3.5c-4 2.3-7.7 5.8-10 9l1.8 1.8c3.2-2.3 6.7-6 8.2-10.8z"/><path d="M9.5 13.5c-2.2 0-3.7 1.6-3.7 3.6 0 1.4-.9 2.4-2.8 2.9 3 1.4 7.6 1 8.1-3 .2-1.3-.4-2.6-1.6-3.5z" fill="currentColor"/>'), // brush
+  shape: P('<circle cx="12" cy="12" r="7" stroke-width="3.4"/>'),     // thick circle outline
+  cutout: P('<circle cx="12" cy="12" r="7.5" stroke-width="2.6" stroke-dasharray="3.2 2.6"/>'),
+  line: P('<path d="M4 20L20 4" stroke-width="2.2"/>'),
+  gradient: P('<path d="M4 8h14M14 4.5L18 8l-4 3.5M4 16h14M14 12.5l4 3.5-4 3.5"/>'),
+  image: P('<rect x="3.5" y="4.5" width="17" height="15" rx="2"/><circle cx="9" cy="10" r="1.8"/><path d="M4 18l5-5 3.5 3.5L15 14l5 5"/>'),
+  material: P('<path d="M12 3l8 4.5v9L12 21l-8-4.5v-9z"/><path d="M4 7.5L12 12l8-4.5M12 12v9"/><path d="M6 11l4 4M6 14.5l3 3M14 16l4-4M14 19.5l5-5" stroke-width="1.2"/>'),
+  pattern: F('<rect x="4" y="4" width="5.3" height="5.3"/><rect x="14.7" y="4" width="5.3" height="5.3"/><rect x="9.35" y="9.35" width="5.3" height="5.3"/><rect x="4" y="14.7" width="5.3" height="5.3"/><rect x="14.7" y="14.7" width="5.3" height="5.3"/>'),
+  noise: P('<path d="M2.5 12c2-5 4-5 6 0s4 5 6 0 4-5 6.5 0"/>'),
+  text: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3.2" stroke-linecap="round"><path d="M5 5.5h14M12 5.5V20"/></svg>`,
+  effect: P('<path d="M4 20L15 9"/><path d="M15 9l2-2"/><path d="M17 3v2M20 6h-2M19.5 3.5l-1.3 1.3M11 4v1.5M20 12h-1.5" stroke-width="1.6"/>'),
+  mesh: P('<path d="M12 3l8 4.5v9L12 21l-8-4.5v-9z"/><path d="M4 7.5L12 12l8-4.5M12 12v9"/>'),
+  dummy: F('<circle cx="12" cy="4.6" r="2.6"/><path d="M8 8.5h8l-1 7h-1.4l-.4 6h-2.4l-.4-6H9z"/><path d="M9.6 15.5h1.6l-.3 6H8.6zM12.8 15.5h1.6l1 6h-2.3z"/>'),
+  lighting: P('<circle cx="12" cy="12" r="4"/><path d="M12 2.5v2.5M12 19v2.5M2.5 12H5M19 12h2.5M5.3 5.3l1.8 1.8M16.9 16.9l1.8 1.8M5.3 18.7l1.8-1.8M16.9 7.1l1.8-1.8"/>'),
+  particle: F('<circle cx="6" cy="7" r="2.2"/><circle cx="15" cy="5" r="1.2"/><circle cx="17.5" cy="13" r="2.6"/><circle cx="9" cy="15" r="1.5"/><circle cx="5" cy="19.5" r="1"/><circle cx="13.5" cy="19.5" r="1.3"/>'),
+  plane: P('<path d="M7 6h14l-4 12H3z"/>'),
+  hatching: P('<path d="M4 12L12 4M4 18L18 4M8 20L20 8M14 20l6-6"/>'),
+  camera: P('<rect x="3" y="8" width="13" height="10" rx="1.5"/><path d="M16 11.5l5-3v9l-5-3z"/><circle cx="6.5" cy="5" r="2"/><circle cx="12" cy="5" r="2"/>'),
+  transition: P('<rect x="3" y="4" width="12" height="10" rx="1.5"/><rect x="9" y="10" width="12" height="10" rx="1.5"/>'),
+  fractal: P('<path d="M12 12a1.5 1.5 0 1 1 1.5 1.5A3.5 3.5 0 1 1 17 10a6 6 0 1 1-6-6 8.5 8.5 0 1 1-8.5 8.5"/><circle cx="18" cy="17.5" r="1" fill="currentColor"/><circle cx="5.5" cy="6" r=".8" fill="currentColor"/>'),
+  sound: P('<path d="M4 9.5h3.5L12 5.5v13l-4.5-4H4z"/><path d="M15.5 9a4 4 0 0 1 0 6M18 6.5a7.5 7.5 0 0 1 0 11"/>'),
+  scene: P('<rect x="3" y="5" width="18" height="14" rx="1.5"/><path d="M3 9h18"/>'),
+  default: P('<rect x="3" y="5" width="18" height="14" rx="1.5" stroke-dasharray="3 2"/>'),
+};
+
+/** Symbol for an object row. Color objects are a dot in their own colour. */
+export function typeIcon(type: string, color?: string): string {
+  if (type === 'color') return `<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="7" fill="${color || '#000'}" stroke="rgba(255,255,255,.55)" stroke-width="1.2"/></svg>`;
+  return typeSymbols[type] ?? typeSymbols.group;
+}
 
 export type IconName = keyof typeof icons;
 

@@ -163,7 +163,7 @@ class Pass {
       const mm = this.m.translate(o.x, o.y);
       ctx.setTransform(mm);
       const st = this.env.stroke && this.env.stroke.objId === o.id ? this.env.stroke.stroke : null;
-      if (st && (st.kind === 'highlighter')) {
+      if (st && !st.direct && st.composite !== 'source-over') {
         // preview the multiply merge against the drawing itself, not the backdrop
         const tmp = new OffscreenCanvas(this.w, this.h).getContext('2d')!;
         tmp.setTransform(mm);
@@ -177,7 +177,7 @@ class Pass {
         if (layer) this.tiles(ctx, layer, o, mm);
         const fl = this.env.floating;
         if (fl && fl.objId === o.id) ctx.drawImage(fl.canvas, fl.x, fl.y);
-        if (st && !st.erase) {
+        if (st && !st.direct) {
           ctx.globalAlpha = alpha * st.alpha;
           ctx.globalCompositeOperation = blend === 'source-over' ? st.composite : blend;
           this.tiles(ctx, st.buffer, o, mm);
@@ -190,17 +190,25 @@ class Pass {
   private tiles(ctx: AnyCtx, layer: TileLayer, o: Obj, mm: DOMMatrix) {
     const v = this.vis;
     const x0 = v.x0 - o.x - TILE, y0 = v.y0 - o.y - TILE, x1 = v.x1 - o.x, y1 = v.y1 - o.y;
-    // A small overlap hides hairline seams between tiles at fractional zoom levels.
     const scale = Math.hypot(mm.a, mm.b) || 1;
-    const ov = scale > 1.01 || scale < 0.99 ? Math.min(1, 0.5 / scale) : 0;
     ctx.imageSmoothingEnabled = scale < 2;
+    // Without rotation, snap each tile's edges to whole screen pixels so neighbours meet
+    // exactly: no hairline gaps and no darker double-drawn line on see-through paint.
+    const straight = Math.abs(mm.b) < 1e-9 && Math.abs(mm.c) < 1e-9;
+    const ov = !straight && (scale > 1.01 || scale < 0.99) ? Math.min(1, 0.5 / scale) : 0;
+    if (straight) { ctx.save(); ctx.setTransform(1, 0, 0, 1, 0, 0); }
     for (const [k, t] of layer.tiles) {
       const [tx, ty] = parseKey(k);
       const px = tx * TILE, py = ty * TILE;
       if (px < x0 || py < y0 || px > x1 || py > y1) continue;
-      if (ov) ctx.drawImage(t, px, py, TILE + ov, TILE + ov);
+      if (straight) {
+        const sx0 = Math.round(px * mm.a + mm.e), sx1 = Math.round((px + TILE) * mm.a + mm.e);
+        const sy0 = Math.round(py * mm.d + mm.f), sy1 = Math.round((py + TILE) * mm.d + mm.f);
+        ctx.drawImage(t, sx0, sy0, sx1 - sx0, sy1 - sy0);
+      } else if (ov) ctx.drawImage(t, px, py, TILE + ov, TILE + ov);
       else ctx.drawImage(t, px, py);
     }
+    if (straight) ctx.restore();
   }
 }
 

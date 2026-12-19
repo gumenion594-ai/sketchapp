@@ -50,3 +50,10 @@ npm run tauri android build --apk   # Android APK
 - `src/store` – storage (browser storage now; project files in the installed app later)
 - `src/ui` – library, editor, menus
 - `src-tauri` – the Tauri 2 native shell
+
+## Brush credits
+
+Some brush tips and the pencil paper texture (in `public/brushes/`) come from
+[David Revoy's Krita brush kit](https://github.com/Deevad/deevad-krita-brushpresets),
+licensed under [CC-BY 4.0](https://creativecommons.org/licenses/by/4.0/) — credit:
+David Revoy, www.davidrevoy.com. They were converted to alpha masks for Sketchapp.

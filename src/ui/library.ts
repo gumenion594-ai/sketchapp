@@ -160,7 +160,7 @@ export class Library {
 
   private async newDoc() {
     const types: { t: DocType; name: string; ic: string; ready: boolean }[] = [
-      { t: 'canvas', name: 'Canvas', ic: icons.canvas, ready: true },
+      { t: 'canvas', name: 'Canvas', ic: icons.docCanvas, ready: true },
       { t: 'animation', name: 'Animation', ic: icons.animation, ready: false },
       { t: 'book', name: 'Book', ic: icons.book, ready: false },
       { t: 'movie', name: 'Movie', ic: icons.movie, ready: false },
