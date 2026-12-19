@@ -12,7 +12,7 @@ interface Hit { thumb: string; full: string; fallback?: string; credit: Credit; 
 /** Wikimedia asks apps to say who they are; browsers can't change User-Agent, so this header does it. */
 const WM_HEADERS = { 'Api-User-Agent': 'Sketchapp/0.7 (drawing app; reference picture search)' };
 
-const SOURCES: [string, string][] = [['openverse', 'Openverse'], ['commons', 'Wikimedia Commons']];
+const SOURCES: [string, string][] = [['commons', 'Wikimedia Commons'], ['openverse', 'Openverse']];
 
 async function searchOpenverse(q: string, page: number): Promise<Hit[]> {
   const r = await fetch(`https://api.openverse.org/v1/images/?q=${encodeURIComponent(q)}&page_size=20&page=${page}&mature=false`);
@@ -69,7 +69,7 @@ export function openGoogleImages(q: string) {
 /** The search sheet. Resolves with the chosen picture, or null when closed. */
 export function searchImages(initial = ''): Promise<Found | null> {
   return new Promise((resolve) => {
-    let src = localStorage.getItem('sketchapp.imgsrc') || 'openverse';
+    let src = localStorage.getItem('sketchapp.imgsrc') || 'commons';
     let page = 1, query = '', busy = false;
     const input = h('input', { class: 'is-input', type: 'search', placeholder: 'Search pictures (e.g. horse running)', value: initial }) as HTMLInputElement;
     const srcSel = h('select', { class: 'param-select is-src' }, ...SOURCES.map(([k, n]) => h('option', { value: k, selected: k === src }, n))) as HTMLSelectElement;
@@ -116,7 +116,7 @@ export function searchImages(initial = ''): Promise<Found | null> {
       h('div', { class: 'is-bar' }, input, srcSel, h('button', { class: 'btn small primary', onclick: () => run(false) }, 'Search')),
       status, h('div', { class: 'is-scroll' }, grid, more),
       h('div', { class: 'is-foot' },
-        h('span', { class: 'pm-note' }, 'Free pictures from Openverse and Wikimedia Commons. Added as a Reference: shown while drawing, left out of exports.'),
+        h('span', { class: 'pm-note' }, 'Free pictures from Wikimedia Commons and Openverse. Added as a Reference: shown while drawing, left out of exports.'),
         h('button', { class: 'btn small', title: 'Opens Google Images in the browser. Save a picture there, then use Add → Image.', onclick: () => {
           if (!input.value.trim()) { toast('Type what to search for first'); return; }
           openGoogleImages(input.value.trim());
