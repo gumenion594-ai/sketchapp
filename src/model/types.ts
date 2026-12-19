@@ -1,6 +1,7 @@
 // Core data model for Sketchapp documents.
 
-export type ObjType = 'canvas' | 'drawing' | 'color' | 'group';
+export type ObjType = 'canvas' | 'drawing' | 'color' | 'group'
+  | 'shape' | 'cutout' | 'line' | 'gradient' | 'image' | 'pattern' | 'noise' | 'text' | 'effect' | 'hatching' | 'fractal';
 
 export type Blend =
   | 'source-over' | 'multiply' | 'screen' | 'overlay' | 'darken' | 'lighten'
@@ -35,6 +36,8 @@ export interface Obj {
   /** Special flag for the Canvas object's automatic Background color child (can't be renamed). */
   isBackground?: boolean;
   collapsed?: boolean;
+  /** Type-specific settings (points, colours, effect values...). */
+  props?: Record<string, any>;
   children: Obj[];
 }
 
@@ -67,7 +70,7 @@ export interface Collection {
 }
 
 /** Things that can hold children and clip them. */
-export const CONTAINER_TYPES: ObjType[] = ['canvas', 'drawing', 'group', 'color'];
+export const CONTAINER_TYPES: ObjType[] = ['canvas', 'drawing', 'group', 'color', 'shape', 'cutout', 'line', 'gradient', 'image', 'pattern', 'noise', 'text', 'hatching', 'fractal'];
 
 export function uid(): string {
   const a = new Uint8Array(9);
@@ -109,7 +112,7 @@ export function findParent(root: Obj, id: string): Obj | null {
 }
 
 export function cloneObj(o: Obj, newIds = false): Obj {
-  const c: Obj = { ...o, children: o.children.map((ch) => cloneObj(ch, newIds)) };
+  const c: Obj = { ...o, props: o.props ? structuredClone(o.props) : undefined, children: o.children.map((ch) => cloneObj(ch, newIds)) };
   if (newIds) c.id = uid();
   return c;
 }

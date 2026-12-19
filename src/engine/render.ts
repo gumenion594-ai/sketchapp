@@ -7,6 +7,7 @@
 import { Obj } from '../model/types';
 import { TileLayer, TILE, parseKey } from './tiles';
 import type { Stroke } from './brushes';
+import { drawLook, drawMask, applyEffect, FILL_TYPES } from './objects';
 
 type AnyCtx = CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D;
 
@@ -72,27 +73,40 @@ class Pass {
   ) {}
 
   root(root: Obj) {
-    const ctx = this.out;
     const env = this.env;
     const rect = env.clipToCanvas ? { x: 0, y: 0, w: env.docW, h: env.docH } : workRect(env);
-    ctx.save();
-    ctx.setTransform(this.m);
-    ctx.beginPath();
-    ctx.rect(rect.x, rect.y, rect.w, rect.h);
-    ctx.clip();
+    // Fills whose (effective) parent is the Canvas cover the canvas itself; elsewhere they
+    // cover their parent, which clips them. A child of a fill acts as a child of the fill's parent.
+    this.rootLevel = new Set();
+    const mark = (o: Obj) => { for (const c of o.children) { this.rootLevel.add(c.id); if (FILL_TYPES.includes(c.type)) mark(c); } };
+    mark(root);
+    const buf = this.pool.get(0, this.w, this.h);
+    buf.save();
+    buf.setTransform(this.m);
+    buf.beginPath();
+    buf.rect(rect.x, rect.y, rect.w, rect.h);
+    buf.clip();
+    buf.setTransform(1, 0, 0, 1, 0, 0);
     const hidden = !root.visible;
-    this.rootLevel = new Set(root.children.map((c) => c.id));
-    for (const c of root.children) this.node(c, ctx, 0, hidden);
-    ctx.restore();
+    for (const c of root.children) this.node(c, buf, 1, hidden);
+    buf.restore();
+    this.composite(this.out, buf.canvas, 1, 'source-over');
   }
 
   private skip(o: Obj) {
     return this.env.exporting && o.reference;
   }
 
+  private get scale() { return Math.hypot(this.m.a, this.m.b) || 1; }
+
   private node(o: Obj, out: AnyCtx, level: number, ancestorHidden: boolean) {
     if (this.skip(o)) return;
     const shown = o.visible && (!ancestorHidden || o.ignoreParentHide);
+    if (o.type === 'effect') {
+      // An Effect changes everything drawn so far in its parent (the objects above it in the list).
+      if (shown) applyEffect({ ...o, opacity: o.opacity }, out as OffscreenCanvasRenderingContext2D, this.scale);
+      return;
+    }
     const kidsHidden = !shown;
     const kids = o.children.filter((c) => !this.skip(c));
 
@@ -103,37 +117,33 @@ class Pass {
     // Quick exit: nothing visible in this subtree
     if (!shown && !kids.some((c) => anyShown(c, true))) return;
 
-    if (o.type === 'group') {
-      const buf = this.pool.get(level, this.w, this.h);
-      for (const c of kids) this.node(c, buf, level + 1, kidsHidden);
-      this.composite(out, buf.canvas, shown ? o.opacity : 1, shown ? o.blend : 'source-over');
-      return;
-    }
-
-    // Drawing / Color with children: children are clipped to this object's pixels.
     const buf = this.pool.get(level, this.w, this.h);
-    if (shown) {
-      this.content(o, buf, 1, 'source-over');
-      for (const c of kids) {
-        if (!anyShown(c, kidsHidden)) continue;
-        const tmp = this.pool.get(level + 1, this.w, this.h);
-        tmp.drawImage(buf.canvas, 0, 0);
-        this.node(c, tmp, level + 2, kidsHidden);
-        buf.globalCompositeOperation = 'source-atop';
-        buf.drawImage(tmp.canvas, 0, 0);
-        buf.globalCompositeOperation = 'source-over';
-      }
-      this.composite(out, buf.canvas, o.opacity, o.blend);
-    } else {
-      // Hidden parent still acts as the limit for children that ignore its hiding.
+    if (shown) this.content(o, buf, 1, 'source-over');
+    for (const c of kids) this.node(c, buf, level + 1, kidsHidden);
+    if (o.type !== 'group') {
+      // children (and effects) only show inside this object's area
       const mask = this.pool.get(level + 1, this.w, this.h);
-      this.content(o, mask, 1, 'source-over');
-      for (const c of kids) this.node(c, buf, level + 2, true);
+      this.maskOf(o, mask);
       buf.globalCompositeOperation = 'destination-in';
       buf.drawImage(mask.canvas, 0, 0);
       buf.globalCompositeOperation = 'source-over';
-      this.composite(out, buf.canvas, 1, 'source-over');
     }
+    this.composite(out, buf.canvas, shown ? o.opacity : 1, shown ? o.blend : 'source-over');
+  }
+
+  private area(o: Obj) {
+    const r = this.rootLevel.has(o.id) ? { x: 0, y: 0, w: this.env.docW, h: this.env.docH } : workRect(this.env);
+    return { x: r.x - o.x, y: r.y - o.y, w: r.w, h: r.h };
+  }
+
+  private maskOf(o: Obj, ctx: AnyCtx) {
+    ctx.save();
+    ctx.setTransform(this.m.translate(o.x, o.y));
+    if (o.type === 'drawing') {
+      const layer = this.env.layers.get(o.id);
+      if (layer) this.tiles(ctx, layer, o, this.m.translate(o.x, o.y));
+    } else drawMask(o, ctx, this.area(o), this.scale, workRect(this.env));
+    ctx.restore();
   }
 
   private composite(out: AnyCtx, src: OffscreenCanvas, alpha: number, blend: GlobalCompositeOperation) {
@@ -158,6 +168,12 @@ class Pass {
       // inside other objects it fills them (clipped by them).
       if (this.rootLevel.has(o.id)) ctx.fillRect(0, 0, this.env.docW, this.env.docH);
       else { const r = workRect(this.env); ctx.fillRect(r.x - 4, r.y - 4, r.w + 8, r.h + 8); }
+    } else if (o.type !== 'drawing') {
+      ctx.setTransform(this.m.translate(o.x, o.y));
+      const ar = this.area(o);
+      // fills stay inside their area (the canvas for top-level ones)
+      if (FILL_TYPES.includes(o.type)) { ctx.beginPath(); ctx.rect(ar.x, ar.y, ar.w, ar.h); ctx.clip(); }
+      drawLook(o, ctx, ar, this.scale);
     } else if (o.type === 'drawing') {
       const layer = this.env.layers.get(o.id);
       const mm = this.m.translate(o.x, o.y);
