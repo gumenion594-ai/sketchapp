@@ -2378,7 +2378,7 @@ export class Editor {
     if (this.solo && this.solo.has(o.id) && [...this.solo][this.solo.size - 1] === o.id) tags.push(h('span', { class: 'row-tag solo' }, 'Solo'));
     const name = h('span', { class: 'row-name' }, o.name);
     const row = h('div', {
-      class: 'obj-row' + (selected ? ' selected' : '') + (!o.visible || hiddenByParent ? ' hidden' : ''),
+      class: 'obj-row' + (selected ? ' selected' : '') + (!o.visible || hiddenByParent ? ' is-hidden' : ''),
       style: { paddingLeft: 4 + depth * 14 + 'px' },
       onclick: () => {
         if (this.selectedId === o.id) { this.renameObj(o); return; }

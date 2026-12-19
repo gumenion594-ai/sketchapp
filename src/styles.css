@@ -162,7 +162,7 @@ input, select { font: inherit; color: inherit; }
 .obj-row { display: flex; align-items: center; gap: 2px; height: 34px; border-radius: 8px; padding-right: 6px; cursor: pointer; font-size: 13px; }
 .obj-row:hover { background: var(--hover); }
 .obj-row.selected { background: var(--accent-bg); }
-.obj-row.hidden .row-name, .obj-row.hidden .row-type, .obj-row.hidden .row-prev { opacity: 0.4; }
+.obj-row.is-hidden .row-name, .obj-row.is-hidden .row-type, .obj-row.is-hidden .row-prev { opacity: 0.4; }
 .row-eye { width: 28px; height: 28px; padding: 6px; border-radius: 7px; color: #C9CBD0; flex: none; }
 .row-eye.dim { opacity: 0.4; }
 .row-caret { width: 16px; height: 22px; padding: 4px 1px; color: var(--muted); flex: none; }
