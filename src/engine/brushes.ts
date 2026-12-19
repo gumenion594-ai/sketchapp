@@ -3,7 +3,7 @@
 // points and pressures always give the same pixels (jitter comes from a seed taken from
 // the stroke's first point, and the paper grain is fixed in document space).
 
-import { TileLayer, TILE } from './tiles';
+import { TileLayer, TILE, Ctx2D } from './tiles';
 
 export type TipShape = 'round' | 'square' | 'chalk' | 'bristle' | 'image';
 /** paint: normal paint into a stroke buffer. smudge: drags pixels already there.

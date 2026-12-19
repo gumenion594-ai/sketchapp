@@ -1542,9 +1542,7 @@ export class Editor {
     const row = h('div', {
       class: 'obj-row' + (selected ? ' selected' : '') + (!o.visible || hiddenByParent ? ' hidden' : ''),
       style: { paddingLeft: 4 + depth * 14 + 'px' },
-      'data-id': o.id,
       onclick: () => {
-        if (this.rowDragJustEnded) { this.rowDragJustEnded = false; return; }
         if (this.selectedId === o.id) { this.renameObj(o); return; }
         this.dropFloating();
         this.finishPoints();
