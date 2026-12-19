@@ -2,7 +2,7 @@
 
 export type ObjType = 'canvas' | 'drawing' | 'color' | 'group'
   | 'shape' | 'cutout' | 'line' | 'gradient' | 'image' | 'pattern' | 'noise' | 'text' | 'effect' | 'hatching' | 'fractal'
-  | 'scene' | 'default' | 'camera';
+  | 'scene' | 'default' | 'camera' | 'sound' | 'transition';
 
 export type Blend =
   | 'source-over' | 'multiply' | 'screen' | 'overlay' | 'darken' | 'lighten'

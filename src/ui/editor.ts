@@ -6,6 +6,9 @@ import {
 } from '../model/types';
 import { copyForNewFrame, changedPaths, interpolateAround, byId, sceneOf, EASINGS } from '../model/anim';
 import { FrameBox } from './frames';
+import { SoundEditor } from './soundEditor';
+import { AudioBank, audioContext, soundClips, scheduleClips, renderMix, wavBlob, defaultSoundProps, Clip, SoundProps } from '../engine/audio';
+import { TRANSITIONS, applyTransition, transitionProgress } from '../engine/transitions';
 import { TileLayer, TILE, copyTile, tileIsEmpty, parseKey, makeTile, TileCanvas, tileId, setTileId, markShared } from '../engine/tiles';
 import { Stroke, PenSettings, BrushDef, BUILTIN_BRUSHES, ERASER, Pt, onTipLoaded, preloadTips } from '../engine/brushes';
 import { brushEditor, allBrushes } from './brushEditor';
@@ -89,7 +92,12 @@ export class Editor {
   onion: OnionSettings = { ...DEFAULT_ONION };
   /** Scene shown in the frame strip and in playback (Scene object id), or null for all. */
   sceneFilter: string | null = null;
-  playing: { timer: number; list: number[]; pos: number } | null = null;
+  playing: { timer: number; list: number[]; pos: number; startPos: number; t0: number; nodes: AudioScheduledSourceNode[] } | null = null;
+  /** Imported sound files of this Animation. */
+  bank = new AudioBank();
+  private savedAudio = new Set<string>();
+  soundEditor: SoundEditor | null = null;
+  private exportRenderer = new Renderer();
   /** Bumped whenever the picture may have changed (onion skin cache). */
   private treeVersion = 0;
   private dirtyCanvases = new Set<TileCanvas>();
@@ -198,6 +206,13 @@ export class Editor {
       // tiles are stored once by id; frames that share a tile point at the same id
       const byTid = new Map<string, TileCanvas>();
       await Promise.all(records.map(async (r) => {
+        if (r.key.startsWith('audio:')) {
+          // imported sound files
+          const aid = r.key.slice(6);
+          this.savedAudio.add(aid);
+          try { await this.bank.add(aid, r.blob); } catch (err) { console.warn('sound not readable', err); }
+          return;
+        }
         const bmp = await createImageBitmap(r.blob);
         const t = makeTile();
         t.getContext('2d')!.drawImage(bmp, 0, 0);
@@ -295,7 +310,9 @@ export class Editor {
         cam.y = Math.round(Math.max(-(H - hh) / 2, Math.min((H - hh) / 2, cam.y)));
       }
     }
-    const kfx = this.anim ? this.keyframeSync(before) : null;
+    const kf0 = this.anim ? this.keyframeSync(before) : null;
+    const ssx = this.anim ? this.sceneSync(before) : null;
+    const kfx = kf0 || ssx ? { undo: () => { ssx?.undo(); kf0?.undo(); }, redo: () => { kf0?.redo(); ssx?.redo(); } } : null;
     const after = cloneObj(this.root);
     const selAfter = this.selectedId;
     if (!kfx && JSON.stringify(before) === JSON.stringify(after) && selBefore === selAfter) return;
@@ -314,13 +331,61 @@ export class Editor {
     const kids = this.root.children;
     if (kids.some((c) => c.type !== 'scene' && c.type !== 'default')) return 'In an Animation the Canvas holds only Defaults and the Scene. Put it inside one of them.';
     if (kids.filter((c) => c.type === 'scene').length !== 1) return 'Each frame has exactly one Scene';
-    let bad: string | null = null, cams = 0;
+    let bad: string | null = null, cams = 0, trs = 0;
     walk(this.root, (o, par) => {
       if (o.type === 'scene' || o.type === 'default') { if (par !== this.root) bad = 'Scenes and Defaults stay right under the Canvas'; }
+      if (o.type === 'sound' && (!par || (par.type !== 'scene' && par.type !== 'default'))) bad = 'A Sound can only be inside the Scene or a Default';
+      if (o.type === 'transition') { trs++; if (par?.type !== 'scene') bad = 'A Transition goes right inside the Scene'; }
       if (o.type === 'camera') { cams++; if (!par || (par.type !== 'scene' && par.type !== 'default')) bad = 'The Camera can only be inside the Scene or a Default'; }
     });
     if (cams > 1) return 'One Camera per frame';
+    if (trs > 1) return 'One Transition per scene';
     return bad;
+  }
+
+  /**
+   * A Sound's settings are the same on every frame it is in, and a Scene's Transition is the same on
+   * every frame of that scene. Returns how to undo/redo the other frames.
+   */
+  private sceneSync(before: Obj) {
+    const bmap = byId(before);
+    const sounds: Obj[] = [];
+    walk(this.root, (o) => {
+      if (o.type !== 'sound') return;
+      const b = bmap.get(o.id);
+      if (b && (JSON.stringify(b.props) !== JSON.stringify(o.props) || b.name !== o.name || b.visible !== o.visible)) sounds.push(o);
+    });
+    const sc = sceneOf(this.root), sb = sceneOf(before);
+    const tr = sc?.children.find((c) => c.type === 'transition') ?? null;
+    const tb = sb?.id === sc?.id ? sb?.children.find((c) => c.type === 'transition') ?? null : tr;
+    const trChanged = JSON.stringify(tr) !== JSON.stringify(tb);
+    if (!sounds.length && !trChanged) return null;
+    const touched: number[] = [], bef: Obj[] = [];
+    this.frames.forEach((f, i) => {
+      if (i === this.cur) return;
+      const snap = cloneObj(f.root);
+      let hit = false;
+      for (const so of sounds) {
+        const o = findObj(f.root, so.id);
+        if (o) { o.props = structuredClone(so.props); o.name = so.name; o.visible = so.visible; hit = true; }
+      }
+      const fsc = sceneOf(f.root);
+      if (trChanged && fsc && fsc.id === sc?.id) {
+        fsc.children = fsc.children.filter((c) => c.type !== 'transition');
+        if (tr) fsc.children.push(cloneObj(tr));
+        hit = true;
+      }
+      if (hit) { touched.push(i); bef.push(snap); }
+    });
+    if (!touched.length) return null;
+    const ids = touched.map((i) => this.frames[i].id);
+    const aft = touched.map((i) => cloneObj(this.frames[i].root));
+    this.frameBox?.invalidate(ids);
+    const apply = (roots: Obj[]) => {
+      ids.forEach((fid, k) => { const f = this.frames.find((x) => x.id === fid); if (f && f !== this.frames[this.cur]) f.root = cloneObj(roots[k]); });
+      this.frameBox?.invalidate(ids);
+    };
+    return { undo: () => apply(bef), redo: () => apply(aft) };
   }
 
   /**
@@ -332,7 +397,7 @@ export class Editor {
     const edits: [string, string[]][] = [];
     walk(this.root, (o) => {
       const b = bmap.get(o.id);
-      if (!b || o.type === 'canvas' || o.type === 'scene' || o.type === 'default') return;
+      if (!b || o.type === 'canvas' || o.type === 'scene' || o.type === 'default' || o.type === 'sound' || o.type === 'transition') return;
       const paths = changedPaths(b, o);
       if (!paths.length) return;
       o.kf = [...new Set([...(o.kf ?? []), ...paths])];
@@ -503,29 +568,205 @@ export class Editor {
     const list = this.visibleFrames();
     let pos = list.indexOf(this.cur);
     if (pos < 0) pos = 0;
-    this.playing = { timer: 0, list, pos };
+    this.playing = { timer: 0, list, pos, startPos: pos, t0: 0, nodes: [] };
+    this.startAudio();
+    // frames follow the audio clock, so picture and sound stay together
     const tick = () => {
-      if (!this.playing) return;
-      this.playing.pos = (this.playing.pos + 1) % this.playing.list.length;
-      this.requestRender();
-      this.frameBox?.refresh();
-      this.playing.timer = window.setTimeout(tick, 1000 / this.fps);
+      const P = this.playing;
+      if (!P) return;
+      const t = Math.max(0, audioContext().currentTime - P.t0);
+      let np = P.startPos + Math.floor(t * this.fps + 1e-6);
+      if (np >= P.list.length) { P.startPos = 0; np = 0; this.startAudio(); }
+      if (np !== P.pos) {
+        P.pos = np;
+        this.requestRender();
+        this.frameBox?.refresh();
+        this.soundEditor?.playhead();
+      }
+      P.timer = requestAnimationFrame(tick);
     };
-    this.playing.timer = window.setTimeout(tick, 1000 / this.fps);
+    this.playing.timer = requestAnimationFrame(tick);
     this.el.classList.add('playing');
     this.requestRender();
     this.frameBox?.refresh();
+    this.soundEditor?.playhead();
   }
 
   stopPlay() {
     if (!this.playing) return;
     const p = this.playing;
-    clearTimeout(p.timer);
+    cancelAnimationFrame(p.timer);
+    this.stopAudio();
     this.playing = null;
     this.el.classList.remove('playing');
     this.goFrame(p.list[p.pos]);
     this.requestRender();
     this.frameBox?.refresh();
+    this.soundEditor?.playhead();
+  }
+
+  /** Starts every Sound that plays from the current playback position (sounds already going are picked up part-way). */
+  private startAudio() {
+    const P = this.playing!;
+    this.stopAudio();
+    const ac = audioContext();
+    ac.resume().catch(() => {});
+    const at = ac.currentTime + 0.06;
+    P.t0 = at; // timeline second startPos/fps plays at `at`
+    const clips = soundClips(P.list.map((i) => ({ root: this.frameRoot(i) })));
+    P.nodes = scheduleClips(ac, ac.destination, this.bank, clips, (c) => c.start / this.fps, P.startPos / this.fps, at, P.list.length / this.fps, false);
+  }
+
+  private stopAudio() {
+    const P = this.playing;
+    if (!P) return;
+    for (const n of P.nodes) { try { n.stop(); } catch { /* not started */ } }
+    P.nodes = [];
+  }
+
+  frameRoot(i: number) { return i === this.cur ? this.root : this.frames[i].root; }
+
+  /** Sound playbacks over all frames (start = frame index). */
+  allClips(): Clip[] { return soundClips(this.frames.map((_, i) => ({ root: this.frameRoot(i) }))); }
+
+  /** Transition shown on frame i: the Scene's Transition acts on its last frames. */
+  transitionAt(i: number): { kind: string; p: number; next: number } | null {
+    const sid = sceneOf(this.frameRoot(i))?.id;
+    if (!sid) return null;
+    const same = (k: number) => k >= 0 && k < this.frames.length && sceneOf(this.frameRoot(k))?.id === sid;
+    let e = i; while (same(e + 1)) e++;
+    let s0 = i; while (same(s0 - 1)) s0--;
+    const tr = sceneOf(this.frameRoot(e))!.children.find((c) => c.type === 'transition' && c.visible);
+    if (!tr) return null;
+    const n = Math.max(1, Math.min(e - s0 + 1, Math.round(tr.props?.length ?? 6)));
+    if (i <= e - n) return null;
+    const kind = tr.props?.kind ?? 'fadeBlack';
+    return { kind, p: transitionProgress(kind, i - (e - n), n), next: e + 1 < this.frames.length ? e + 1 : -1 };
+  }
+
+  /** A finished frame as played and exported: through its Camera, with its scene's Transition. */
+  composeFrame(i: number, ctx: CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D, x: number, y: number, w: number, hh: number, renderer: Renderer) {
+    const root = this.frameRoot(i), f = this.frames[i];
+    const W = this.meta.width, H = this.meta.height;
+    ctx.save();
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.beginPath(); ctx.rect(x, y, w, hh); ctx.clip();
+    ctx.fillStyle = '#000'; ctx.fillRect(x, y, w, hh);
+    const m = new DOMMatrix().translate(x, y).multiply(cameraMatrix(root, W, H, w, hh));
+    renderer.render(ctx, m, ctx.canvas.width, ctx.canvas.height, root, { ...this.envNoStroke(), layers: f.layers, exporting: true, clipToCanvas: true, stroke: null });
+    ctx.restore();
+    const t = this.transitionAt(i);
+    if (t) {
+      const next = t.next >= 0 ? renderFrame(this.frameRoot(t.next), { ...this.envNoStroke(), layers: this.frames[t.next].layers }, Math.max(1, Math.round(w)), Math.max(1, Math.round(hh))) : null;
+      applyTransition(ctx, t.kind, t.p, next, x, y, w, hh);
+    }
+  }
+
+  /** Changes made across several frames (sounds) as one undo step. */
+  changeFrames(label: string, fn: () => void) {
+    this.syncCur();
+    const ids = this.frames.map((f) => f.id);
+    const bef = this.frames.map((f) => cloneObj(f.root));
+    fn();
+    this.syncCur();
+    const aft = this.frames.map((f) => cloneObj(f.root));
+    if (JSON.stringify(bef) === JSON.stringify(aft)) return;
+    const apply = (roots: Obj[]) => {
+      ids.forEach((id, k) => { const f = this.frames.find((x) => x.id === id); if (f) f.root = cloneObj(roots[k]); });
+      this.root = this.frames[this.cur].root;
+      this.frameBox?.invalidate(ids);
+      this.afterTreeChange();
+    };
+    this.rawPush({ label, undo: () => apply(bef), redo: () => apply(aft) });
+    this.root = this.frames[this.cur].root;
+    this.afterTreeChange();
+  }
+
+  /** Each instance of a Sound in a run of frames. */
+  private soundInstances(c: Clip) {
+    return c.frames.map((i) => findObj(this.frames[i].root, c.id)).filter(Boolean) as Obj[];
+  }
+
+  updateSound(c: Clip, patch: Partial<SoundProps>, label: string, objPatch: Partial<Obj> = {}) {
+    this.changeFrames(label, () => { for (const o of this.soundInstances(c)) { o.props = { ...o.props, ...patch }; Object.assign(o, objPatch); } });
+  }
+
+  /** Where a Sound goes on frame `to`: the same Default if that frame has it, else the Scene. */
+  private soundHost(root: Obj, parentId: string | null) {
+    const par = parentId ? findObj(root, parentId) : null;
+    return par && (par.type === 'default' || par.type === 'scene') ? par : sceneOf(root)!;
+  }
+
+  moveSound(c: Clip, to: number, patch: Partial<SoundProps> | null = null, label = 'Move sound') {
+    to = Math.max(0, Math.min(this.frames.length - 1, to));
+    if (to === c.start && !patch) return;
+    this.changeFrames(label, () => {
+      const first = this.frames[c.start].root;
+      const o = cloneObj(findObj(first, c.id)!);
+      if (patch) o.props = { ...o.props, ...patch };
+      const parId = findParent(first, c.id)?.id ?? null;
+      for (const i of c.frames) { const r = this.frames[i].root; const p = findParent(r, c.id); if (p) p.children = p.children.filter((x) => x.id !== c.id); }
+      this.soundHost(this.frames[to].root, parId).children.push(o);
+    });
+  }
+
+  cutSound(c: Clip, at: number) {
+    const p = c.props;
+    const t = p.trimStart + ((at - c.start) / this.fps) * (p.speed || 1);
+    if (at <= c.start || t >= p.trimEnd - 0.01) { toast('Put the playhead inside the sound to cut it'); return; }
+    this.changeFrames('Cut sound', () => {
+      const insts = this.soundInstances(c);
+      const copy = cloneObj(insts[0], true);
+      copy.name = insts[0].name.replace(/ \(\d+\)$/, '') + ' (2)';
+      copy.props = { ...copy.props, trimStart: t, fadeIn: 0 };
+      for (const o of insts) o.props = { ...o.props, trimEnd: t, fadeOut: 0 };
+      const parId = findParent(this.frames[c.start].root, c.id)?.id ?? null;
+      this.soundHost(this.frames[at].root, parId).children.push(copy);
+    });
+  }
+
+  deleteSound(c: Clip) {
+    this.changeFrames('Delete sound', () => {
+      for (const i of c.frames) { const r = this.frames[i].root; const p = findParent(r, c.id); if (p) p.children = p.children.filter((x) => x.id !== c.id); }
+    });
+  }
+
+  /** Import a sound file onto a frame. */
+  async importSound(at = this.cur, host?: Obj) {
+    const file = await new Promise<File | null>((resolve) => {
+      const inp = document.createElement('input');
+      inp.type = 'file'; inp.accept = 'audio/*,.mp3,.wav,.ogg,.m4a,.aac,.flac,.opus,.webm';
+      inp.onchange = () => resolve(inp.files?.[0] ?? null);
+      inp.click();
+    });
+    if (!file) return;
+    const id = uid();
+    let buf: AudioBuffer;
+    try { buf = await this.bank.add(id, file); } catch { toast('That sound file can’t be read here'); return; }
+    const o = makeObj('sound', file.name.replace(/\.[^.]+$/, '').slice(0, 40) || 'Sound', { noCopy: true });
+    o.props = defaultSoundProps(id, file.name, buf.duration) as unknown as Record<string, unknown>;
+    this.goFrame(at);
+    this.changeFrames('Add sound', () => {
+      const h0 = host && findObj(this.root, host.id) ? findObj(this.root, host.id)! : sceneOf(this.root)!;
+      h0.children.push(o);
+      this.selectedId = o.id;
+    });
+    this.markDirty();
+    toast(`Added “${o.name}” at frame ${at + 1}`);
+  }
+
+  selectObject(id: string) {
+    if (!findObj(this.root, id)) return;
+    this.selectedId = id;
+    this.renderPanel();
+    this.requestRender();
+  }
+
+  openSoundEditor() {
+    if (!this.anim) return;
+    if (!this.soundEditor) this.soundEditor = new SoundEditor(this, () => { this.soundEditor?.el.remove(); this.soundEditor = null; });
+    if (!this.soundEditor.el.isConnected) this.stageWrap.append(this.soundEditor.el);
+    this.soundEditor.refresh();
   }
 
   /** Index of the frame on screen (the playing one during playback). */
@@ -792,12 +1033,8 @@ export class Editor {
     const s = Math.min((w - pad * 2) / W, (hh - pad * 2) / H);
     const ow = Math.round(W * s), oh = Math.round(H * s);
     const ox = Math.round((w - ow) / 2), oy = Math.round((hh - oh) / 2);
-    ctx.save();
-    ctx.beginPath(); ctx.rect(ox, oy, ow, oh); ctx.clip();
-    ctx.fillStyle = '#000'; ctx.fillRect(ox, oy, ow, oh);
-    const m = new DOMMatrix().translate(ox, oy).multiply(cameraMatrix(root, W, H, ow, oh));
-    this.renderer.render(ctx, m, w, hh, root, { ...this.envNoStroke(), layers: f.layers, exporting: true, clipToCanvas: true, stroke: null });
-    ctx.restore();
+    void root; void f;
+    this.composeFrame(i, ctx, ox, oy, ow, oh, this.renderer);
     this.zoomLabel.textContent = this.playing ? `${i + 1} / ${this.frames.length}` : Math.round(s / dpr * 100) + '%';
   }
 
@@ -2100,6 +2337,7 @@ export class Editor {
   // ---------- objects panel ----------
   renderPanel() {
     this.frameBox?.refresh();
+    this.soundEditor?.refresh();
     const rows: HTMLElement[] = [];
     const sel = this.selectedId;
     const addRows = (o: Obj, depth: number, parentHidden: boolean) => {
@@ -2247,6 +2485,7 @@ export class Editor {
       case 'text': o.props = { text: 'Text', size: Math.round(H / 8), font: 'sans', color: col, align: 'left', bold: false, italic: false }; o.x = Math.round(c.x - H / 6); o.y = Math.round(c.y - H / 16); break;
       case 'pattern': o.props = { scale: 1 }; break;
       case 'camera': o.props = { w: Math.round(W * 0.8), rot: 0 }; o.name = 'Camera'; break;
+      case 'transition': o.props = { kind: 'fadeBlack', length: 6 }; o.name = 'Transition'; break;
     }
     return o;
   }
@@ -2271,6 +2510,18 @@ export class Editor {
       o.props!.text = t;
     }
     if (this.anim && type === 'camera' && findCamera(this.root)) { toast('There is already a Camera in this frame'); return; }
+    if (type === 'sound') {
+      const s = this.selected;
+      const host = s.type === 'default' ? s : this.root.children.find((c) => c.type === 'default' && this.isInside(s, c));
+      await this.importSound(this.cur, host);
+      return;
+    }
+    if (type === 'transition') {
+      if (sceneOf(this.root)!.children.some((c) => c.type === 'transition')) { toast('This scene already has a Transition'); return; }
+      this.change('Add transition', () => { sceneOf(this.root)!.children.push(o); this.selectedId = o.id; });
+      toast('The Transition plays over the last frames of this scene');
+      return;
+    }
     this.change('Add ' + type, () => {
       const s = this.selected;
       if (this.anim && (type === 'default' || type === 'camera' || s.type === 'canvas')) {
@@ -2481,7 +2732,7 @@ export class Editor {
       ['Fills', [['color', 'Color'], ['gradient', 'Gradient'], ['pattern', 'Pattern'], ['noise', 'Noise'], ['hatching', 'Hatching'], ['fractal', 'Fractal']]],
       ['Changes', [['effect', 'Effect']]],
     ];
-    if (this.anim) groups.push(['Animation', [['default', 'Default'], ['camera', 'Camera']]]);
+    if (this.anim) groups.push(['Animation', [['default', 'Default'], ['camera', 'Camera'], ['sound', 'Sound'], ['transition', 'Transition']]]);
     const canInside = sel.type !== 'canvas' && sel.type !== 'group' && canHaveChildren(sel);
     let inside = sel.type === 'canvas' || sel.type === 'group';
     const where = h('div', { class: 'seg add-where' });
@@ -2630,13 +2881,14 @@ export class Editor {
 
     this.typeParams(o, box);
 
-    box.append(slider('Opacity', Math.round(o.opacity * 100), 0, 100, 1,
+    const pictureless = o.type === 'sound' || o.type === 'transition' || o.type === 'camera';
+    if (!pictureless) box.append(slider('Opacity', Math.round(o.opacity * 100), 0, 100, 1,
       (v) => { o.opacity = v / 100; this.requestRender(); }, (v) => v + '%',
       (v, v0) => { o.opacity = v0 / 100; this.change('Opacity', () => { o.opacity = v / 100; }); }));
 
     const blend = h('select', { class: 'param-select' }, ...Object.entries(BLEND_NAMES).map(([k, n]) => h('option', { value: k, selected: k === o.blend }, n)));
     blend.addEventListener('change', () => this.change('Blend mode', () => { o.blend = blend.value as Blend; }));
-    box.append(h('div', { class: 'param-line' }, h('span', {}, 'Blend'), blend));
+    if (!pictureless) box.append(h('div', { class: 'param-line' }, h('span', {}, 'Blend'), blend));
 
     const lockLine = toggle('Lock', !!o.locked, (v) => this.change(v ? 'Lock' : 'Unlock', () => { o.locked = v; }));
     lockLine.firstElementChild!.prepend(h('span', { class: 'lock-ic' + (o.locked ? ' on' : ''), html: o.locked ? icons.lock : icons.unlock }));
@@ -2745,6 +2997,28 @@ export class Editor {
     const pct = (v: number) => Math.round(v * 100) + '%';
 
     switch (o.type) {
+      case 'sound': {
+        const d = P.duration ?? 1;
+        const sec = (v: number) => v.toFixed(2) + ' s';
+        num('Volume', 'volume', 1, 0, 2, 0.05, pct);
+        num('Fade in', 'fadeIn', 0, 0, Math.min(10, d), 0.05, sec);
+        num('Fade out', 'fadeOut', 0, 0, Math.min(10, d), 0.05, sec);
+        num('Speed', 'speed', 1, 0.25, 4, 0.05, (v) => v.toFixed(2) + '×');
+        chk('Keep pitch', 'keepPitch', true);
+        chk('Loop to the end of the animation', 'loop');
+        num('Trim start', 'trimStart', 0, 0, d, 0.01, sec);
+        num('Trim end', 'trimEnd', d, 0, d, 0.01, sec);
+        chk('Solo', 'solo');
+        btn('Open Sound editor', () => this.openSoundEditor());
+        box.append(h('p', { class: 'pm-note' }, `${P.file ?? 'Sound'} · ${d.toFixed(1)} s. It starts on the frame it is in; the eye mutes it.`));
+        break;
+      }
+      case 'transition': {
+        sel('Kind', 'kind', 'fadeBlack', TRANSITIONS);
+        num('Length', 'length', 6, 1, 120, 1, (v) => v + (v === 1 ? ' frame' : ' frames'));
+        box.append(h('p', { class: 'pm-note' }, 'Plays over the last frames of this scene, into the first frame of the next scene (or black after the last). The same on every frame of the scene.'));
+        break;
+      }
       case 'camera': {
         const W = this.meta.width;
         num('Size', 'w', W, Math.round(W * 0.1), W, 1, (v) => Math.round((v / W) * 100) + '% of the canvas');
@@ -2979,8 +3253,14 @@ export class Editor {
     const ow = Math.max(2, Math.round(W * sc)), oh = Math.max(2, Math.round(H * sc));
     const list = range.value === 'scene' ? this.frames.map((f, i) => (sceneOf(f.root)?.id === scene?.id ? i : -1)).filter((i) => i >= 0) : this.frames.map((_, i) => i);
     const draw = (k: number, ctx: OffscreenCanvasRenderingContext2D) => {
-      const f = this.frames[list[k]];
-      renderFrame(f.root, { ...this.envNoStroke(), layers: f.layers }, ctx.canvas.width, ctx.canvas.height, ctx);
+      this.composeFrame(list[k], ctx, 0, 0, ctx.canvas.width, ctx.canvas.height, this.exportRenderer);
+    };
+    // the sounds of the exported frames, mixed (Reference and muted sounds left out)
+    const mix = async () => {
+      if (fmt.value === 'gif') return null;
+      const clips = soundClips(list.map((i) => ({ root: this.frameRoot(i) })));
+      if (!clips.length) return null;
+      try { return await renderMix(this.bank, clips, (c) => c.start / this.fps, list.length / this.fps); } catch (err) { console.warn(err); return null; }
     };
     const save = (blob: Blob, ext: string) => {
       const a = h('a', { href: URL.createObjectURL(blob), download: `${this.meta.name}.${ext}` });
@@ -3008,9 +3288,12 @@ export class Editor {
     try {
       const { exportMp4, exportGif, exportPngZip } = await import('../engine/animExport');
       let blob: Blob | null = null;
-      if (fmt.value === 'mp4') blob = await exportMp4(list.length, ow, oh, this.fps, draw, progress);
+      label.textContent = 'Mixing sound…';
+      const sound = await mix();
+      if (fmt.value === 'mp4') blob = await exportMp4(list.length, ow, oh, this.fps, draw, progress, sound);
       else if (fmt.value === 'gif') blob = await exportGif(list.length, ow, oh, this.fps, draw, progress);
-      else blob = await exportPngZip(list.length, ow, oh, this.meta.name.replace(/[^\w-]+/g, '_'), draw, progress);
+      else blob = await exportPngZip(list.length, ow, oh, this.meta.name.replace(/[^\w-]+/g, '_'), draw, progress,
+        sound ? { 'sound.wav': new Uint8Array(await wavBlob(sound).arrayBuffer()) } : {});
       if (!cancelled) closeProgress();
       if (blob) { save(blob, fmt.value === 'png' ? 'zip' : fmt.value); toast('Exported'); }
     } catch (err) {
@@ -3089,6 +3372,13 @@ export class Editor {
         return { id: f.id, root: cloneObj(f.root), tiles };
       });
       const put: TileRecord[] = [];
+      const audio = new Set<string>();
+      for (const f of this.frames) walk(f.root, (o) => { if (o.type === 'sound' && o.props?.audio) audio.add(o.props.audio as string); });
+      for (const aid of audio) {
+        live.add('audio:' + aid);
+        const blob = this.bank.blobs.get(aid);
+        if (blob && !this.savedAudio.has(aid)) put.push({ id: `${this.meta.id}/audio:${aid}`, doc: this.meta.id, obj: '~audio', key: 'audio:' + aid, blob });
+      }
       const seen = new Set<string>();
       const add = async (tid: string, t: TileCanvas) => {
         if (seen.has(tid) || !live.has(tid)) return;
@@ -3105,6 +3395,7 @@ export class Editor {
       this.meta.updated = Date.now();
       const data: DocData = { id: this.meta.id, root: frames[0].root, workMargin: this.margin, frames, fps: this.fps, current: this.cur, onion: this.onion };
       await store.saveDoc(this.meta, data, put, del);
+      this.savedAudio = audio;
     })();
     try { await this.saving; } catch (err) {
       console.error(err);

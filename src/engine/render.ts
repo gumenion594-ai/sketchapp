@@ -160,7 +160,7 @@ class Pass {
 
   /** Draws an object's own content (not its children). */
   private content(o: Obj, ctx: AnyCtx, alpha: number, blend: GlobalCompositeOperation) {
-    if (alpha <= 0 || NO_CLIP.includes(o.type) || o.type === 'camera') return;
+    if (alpha <= 0 || NO_CLIP.includes(o.type) || o.type === 'camera' || o.type === 'sound' || o.type === 'transition') return;
     ctx.save();
     ctx.globalAlpha = alpha;
     ctx.globalCompositeOperation = blend;

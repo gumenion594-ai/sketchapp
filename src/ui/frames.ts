@@ -4,7 +4,7 @@
 
 import type { Editor } from './editor';
 import { h, popover, toast } from './dom';
-import { icons } from './icons';
+import { icons, typeSymbols } from './icons';
 import { slider, toggle } from './controls';
 import { colorMenu } from './colorMenu';
 import { sceneOf, keyframesOf } from '../model/anim';
@@ -58,6 +58,7 @@ export class FrameBox {
       h('div', { class: 'fb-actions' },
         h('button', { class: 'btn small', title: 'Adds a copy of the last frame at the end', onclick: () => this.ed.addFrame() }, h('span', { class: 'ic', html: icons.newFrame }), 'New frame'),
         h('button', { class: 'btn small', title: 'Starts a new scene with a fresh frame', onclick: () => this.ed.addScene() }, h('span', { class: 'ic', html: icons.newScene }), 'New scene'),
+        h('button', { class: 'fb-btn', title: 'Sound editor', html: typeSymbols.sound, onclick: () => this.ed.openSoundEditor() }),
         h('button', { class: 'fb-btn danger', title: 'Delete this frame', html: icons.trash, onclick: () => this.ed.deleteFrame() })),
     );
     this.refresh();

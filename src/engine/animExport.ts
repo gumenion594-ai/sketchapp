@@ -28,11 +28,50 @@ export async function canExportMp4(w: number, h: number, fps: number) {
 
 const even = (n: number) => Math.max(2, Math.round(n / 2) * 2);
 
-export async function exportMp4(count: number, w: number, h: number, fps: number, draw: DrawFrame, progress: Progress): Promise<Blob | null> {
+/** Picks an audio codec this device can encode into MP4: AAC, else Opus. */
+async function pickAudio(rate: number, channels: number) {
+  if (typeof AudioEncoder === 'undefined') return null;
+  const options: { codec: string; mux: 'aac' | 'opus' }[] = [{ codec: 'mp4a.40.2', mux: 'aac' }, { codec: 'opus', mux: 'opus' }];
+  for (const o of options) {
+    const cfg: AudioEncoderConfig = { codec: o.codec, sampleRate: rate, numberOfChannels: channels, bitrate: 160000 };
+    try { if ((await AudioEncoder.isConfigSupported(cfg)).supported) return { cfg, mux: o.mux }; } catch { /* try next */ }
+  }
+  return null;
+}
+
+/** Encodes the sound mix into the muxer's audio track. */
+async function encodeAudio(muxer: Muxer<ArrayBufferTarget>, a: { cfg: AudioEncoderConfig }, buf: AudioBuffer, seconds: number) {
+  let err: Error | null = null;
+  const enc = new AudioEncoder({ output: (chunk, meta) => muxer.addAudioChunk(chunk, meta), error: (e) => { err = e as Error; } });
+  enc.configure(a.cfg);
+  const ch = buf.numberOfChannels, rate = buf.sampleRate, total = Math.min(buf.length, Math.ceil(seconds * rate));
+  const chans = Array.from({ length: ch }, (_, k) => buf.getChannelData(k));
+  const N = 1024;
+  for (let s = 0; s < total; s += N) {
+    if (err) throw err;
+    const n = Math.min(N, total - s);
+    const data = new Float32Array(n * ch);
+    for (let k = 0; k < ch; k++) data.set(chans[k].subarray(s, s + n), k * n);
+    const ad = new AudioData({ format: 'f32-planar', sampleRate: rate, numberOfFrames: n, numberOfChannels: ch, timestamp: Math.round((s / rate) * 1e6), data });
+    enc.encode(ad);
+    ad.close();
+    if (enc.encodeQueueSize > 32) await new Promise((r) => setTimeout(r, 0));
+  }
+  await enc.flush();
+  if (err) throw err;
+  enc.close();
+}
+
+export async function exportMp4(count: number, w: number, h: number, fps: number, draw: DrawFrame, progress: Progress, audio: AudioBuffer | null = null): Promise<Blob | null> {
   w = even(w); h = even(h);
   const pick = await pickCodec(w, h, fps);
   if (!pick) throw new Error('This device can’t make MP4 video here. Try GIF or PNG frames.');
-  const muxer = new Muxer({ target: new ArrayBufferTarget(), video: { codec: pick.mux, width: w, height: h, frameRate: fps }, fastStart: 'in-memory' });
+  const apick = audio ? await pickAudio(audio.sampleRate, audio.numberOfChannels) : null;
+  const muxer = new Muxer({
+    target: new ArrayBufferTarget(), video: { codec: pick.mux, width: w, height: h, frameRate: fps }, fastStart: 'in-memory',
+    ...(apick && audio ? { audio: { codec: apick.mux, sampleRate: audio.sampleRate, numberOfChannels: audio.numberOfChannels }, firstTimestampBehavior: 'offset' as const } : {}),
+  });
+  if (apick && audio) await encodeAudio(muxer, apick, audio, count / fps);
   let err: Error | null = null;
   const enc = new VideoEncoder({ output: (chunk, meta) => muxer.addVideoChunk(chunk, meta), error: (e) => { err = e as Error; } });
   enc.configure(pick.cfg);
@@ -70,8 +109,8 @@ export async function exportGif(count: number, w: number, h: number, fps: number
   return new Blob([gif.bytes().slice()], { type: 'image/gif' });
 }
 
-export async function exportPngZip(count: number, w: number, h: number, name: string, draw: DrawFrame, progress: Progress): Promise<Blob | null> {
-  const files: Record<string, Uint8Array> = {};
+export async function exportPngZip(count: number, w: number, h: number, name: string, draw: DrawFrame, progress: Progress, extra: Record<string, Uint8Array> = {}): Promise<Blob | null> {
+  const files: Record<string, Uint8Array> = { ...extra };
   const c = new OffscreenCanvas(w, h), ctx = c.getContext('2d')!;
   const pad = String(count).length;
   for (let i = 0; i < count; i++) {
