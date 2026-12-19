@@ -303,3 +303,56 @@ input, select { font: inherit; color: inherit; }
 .lasso-bar .btn { display: inline-flex; align-items: center; gap: 6px; }
 .lasso-bar .ic { width: 16px; height: 16px; display: inline-flex; }
 .lasso-bar .ic svg { width: 100%; height: 100%; }
+
+/* ---------- Animation: Frames box (top right, above the object panel) ---------- */
+.framebox { background: var(--card); border-radius: 12px; padding: 8px 8px 10px; flex: none; display: flex; flex-direction: column; gap: 6px; }
+.fb-head { display: flex; align-items: center; gap: 6px; }
+.fb-title { width: 18px; height: 18px; color: var(--muted); display: inline-flex; }
+.fb-title svg { width: 100%; height: 100%; }
+.fb-name { font-size: 13px; font-weight: 600; }
+.fb-scene { flex: 1; min-width: 0; height: 30px; font-size: 12px; margin-left: 4px; }
+.fb-strip { display: flex; gap: 6px; overflow-x: auto; overflow-y: hidden; padding: 2px 2px 4px 6px; touch-action: pan-x; -webkit-user-select: none; user-select: none; }
+.fb-strip::-webkit-scrollbar { height: 6px; }
+.fb-strip::-webkit-scrollbar-thumb { background: var(--line2); border-radius: 3px; }
+.fr { flex: none; display: flex; flex-direction: column; align-items: center; gap: 2px; cursor: pointer; position: relative; border-radius: 8px; padding: 2px; touch-action: pan-x; }
+.fr-scene { height: 13px; font-size: 10px; font-weight: 600; color: #FFC24C; white-space: nowrap; align-self: flex-start; max-width: 64px; overflow: hidden; text-overflow: ellipsis; }
+.fr.scene-start::before { content: ''; position: absolute; left: -4px; top: 2px; bottom: 2px; width: 2px; background: #FFC24C; border-radius: 1px; }
+.fr-img { display: block; border-radius: 4px; background: #000; outline: 1.5px solid var(--line2); }
+.fr.current .fr-img { outline: 2px solid var(--accent); }
+.fr-foot { display: flex; align-items: center; gap: 4px; height: 14px; }
+.fr-num { font-size: 10px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.fr.current .fr-num { color: #fff; font-weight: 600; }
+.fr-key { width: 7px; height: 7px; background: #FFC24C; transform: rotate(45deg); border-radius: 1px; }
+.fr.dragging { opacity: 0.5; }
+.fr.drop-left { box-shadow: -3px 0 0 var(--accent); }
+.fr.drop-right { box-shadow: 3px 0 0 var(--accent); }
+.fb-controls { display: flex; align-items: center; gap: 2px; }
+.fb-btn { width: 30px; height: 30px; padding: 7px; border-radius: 8px; color: #D6D8DD; display: inline-flex; align-items: center; justify-content: center; flex: none; }
+.fb-btn svg { width: 100%; height: 100%; }
+.fb-btn:hover { background: var(--hover); }
+.fb-btn.active { background: var(--accent-bg); color: #fff; }
+.fb-btn.play { background: var(--hover); }
+.fb-btn.play.active { background: var(--accent); }
+.fb-btn.tiny { width: 22px; height: 26px; padding: 5px 4px; }
+.fb-btn.danger { color: var(--danger); }
+.fb-count { font-size: 11px; color: var(--muted); margin: 0 3px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.fb-chip { height: 26px; padding: 0 7px; border-radius: 13px; background: var(--hover); font-size: 11px; font-weight: 600; white-space: nowrap; }
+.fb-sp { flex: 1; }
+.fb-actions { display: flex; align-items: center; gap: 6px; }
+.fb-actions .btn.small { margin-top: 0; flex: 1; padding: 0 8px; font-size: 12px; gap: 5px; }
+.fb-actions .btn .ic svg { width: 100%; height: 100%; }
+.editor.anim .params { max-height: 34%; }
+.editor.playing .toolcol, .editor.playing .tb-center { opacity: 0.4; pointer-events: none; }
+.menu-pad { padding: 10px 12px; width: 260px; }
+.fps-presets { display: flex; gap: 4px; flex-wrap: wrap; }
+.fps-presets .btn.small { padding: 0 10px; }
+/* keyframe info in the settings */
+.kf-box { border: 1px solid #5a4a22; background: rgba(255,194,76,0.06); border-radius: 10px; padding: 8px 10px; margin: 4px 0 10px; }
+.kf-head { display: flex; align-items: center; gap: 8px; font-size: 12px; font-weight: 600; color: #FFC24C; }
+.kf-dia { width: 8px; height: 8px; background: #FFC24C; transform: rotate(45deg); border-radius: 1px; }
+.kf-list { font-size: 12px; color: var(--muted); margin: 4px 0 6px; }
+/* export progress */
+.export-progress { min-width: 280px; }
+.progress { height: 8px; background: var(--bg); border-radius: 4px; overflow: hidden; margin-top: 8px; }
+.progress-fill { height: 100%; width: 0; background: var(--accent); transition: width .15s; }
+button.nd-type { color: inherit; }

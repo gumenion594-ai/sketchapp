@@ -25,6 +25,19 @@ export function copyTile(t: TileCanvas): TileCanvas {
   return c;
 }
 
+/** Tiles used by more than one frame. Writing to one makes a private copy first. */
+const SHARED = new WeakSet<TileCanvas>();
+/** Stored id of each tile (animations store each shared tile once). */
+const TILE_IDS = new WeakMap<TileCanvas, string>();
+
+export function tileId(t: TileCanvas, make: () => string): string {
+  let id = TILE_IDS.get(t);
+  if (!id) { id = make(); TILE_IDS.set(t, id); }
+  return id;
+}
+export function setTileId(t: TileCanvas, id: string) { TILE_IDS.set(t, id); }
+export function markShared(t: TileCanvas) { SHARED.add(t); }
+
 export class TileLayer {
   tiles = new Map<string, TileCanvas>();
 
@@ -36,7 +49,22 @@ export class TileLayer {
     const k = tileKey(tx, ty);
     let t = this.tiles.get(k);
     if (!t) { t = makeTile(); this.tiles.set(k, t); }
-    return t;
+    return this.own(k, t);
+  }
+
+  /** Before writing: a tile shared with another frame is replaced by a private copy. */
+  own(k: string, t: TileCanvas): TileCanvas {
+    if (!SHARED.has(t)) return t;
+    const c = copyTile(t);
+    this.tiles.set(k, c);
+    return c;
+  }
+
+  /** A layer for a new frame that uses the same tiles until one of them is drawn on. */
+  share(): TileLayer {
+    const l = new TileLayer();
+    for (const [k, t] of this.tiles) { SHARED.add(t); l.tiles.set(k, t); }
+    return l;
   }
 
   /** Calls fn for every tile overlapping the rect (doc coords). Creates tiles if `create`. */
@@ -53,6 +81,7 @@ export class TileLayer {
           t = makeTile();
           this.tiles.set(k, t);
         }
+        t = this.own(k, t);
         const ctx = t.getContext('2d')!;
         ctx.setTransform(1, 0, 0, 1, -tx * TILE, -ty * TILE);
         fn(ctx, tx, ty, k, t);

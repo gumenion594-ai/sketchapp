@@ -70,6 +70,14 @@ export const icons = {
   edit: P('<path d="M4 20h4L19 9a2.8 2.8 0 0 0-4-4L4 16z"/>'),
   docCanvas: P('<rect x="3" y="5" width="18" height="14" rx="1.5"/>'),
   ref: P('<circle cx="10.5" cy="10.5" r="6"/><path d="M15 15l5 5"/>'),
+  play: P('<path d="M8 5v14l11-7z" fill="currentColor"/>'),
+  pause: P('<rect x="6.5" y="5" width="4" height="14" rx="1" fill="currentColor"/><rect x="13.5" y="5" width="4" height="14" rx="1" fill="currentColor"/>'),
+  prevFrame: P('<path d="M15 6l-6 6 6 6"/>'),
+  nextFrame: P('<path d="M9 6l6 6-6 6"/>'),
+  onion: P('<rect x="3" y="7" width="11" height="11" rx="1.5" stroke-dasharray="2 2"/><rect x="10" y="4" width="11" height="11" rx="1.5"/>'),
+  newFrame: P('<rect x="4" y="5" width="12" height="14" rx="1.5"/><path d="M19 9v6M16 12h6"/>'),
+  newScene: P('<rect x="3" y="5" width="13" height="14" rx="1.5"/><path d="M3 9h13M20 9v6M17 12h6"/>'),
+  frames: P('<rect x="3" y="6" width="5" height="12" rx="1"/><rect x="9.5" y="6" width="5" height="12" rx="1"/><rect x="16" y="6" width="5" height="12" rx="1"/>'),
 };
 
 /** Object-type symbols from the design doc's object table. */

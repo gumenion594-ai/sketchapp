@@ -11,6 +11,9 @@ import { drawLook, drawMask, applyEffect, FILL_TYPES } from './objects';
 
 type AnyCtx = CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D;
 
+/** Containers that only group: they draw nothing themselves and don't clip what's inside. */
+const NO_CLIP = ['group', 'scene', 'default'];
+
 export interface RenderEnv {
   layers: Map<string, TileLayer>;
   docW: number;
@@ -78,7 +81,7 @@ class Pass {
     // Fills whose (effective) parent is the Canvas cover the canvas itself; elsewhere they
     // cover their parent, which clips them. A child of a fill acts as a child of the fill's parent.
     this.rootLevel = new Set();
-    const mark = (o: Obj) => { for (const c of o.children) { this.rootLevel.add(c.id); if (FILL_TYPES.includes(c.type)) mark(c); } };
+    const mark = (o: Obj) => { for (const c of o.children) { this.rootLevel.add(c.id); if (FILL_TYPES.includes(c.type) || c.type === 'scene' || c.type === 'default') mark(c); } };
     mark(root);
     const buf = this.pool.get(0, this.w, this.h);
     buf.save();
@@ -120,7 +123,7 @@ class Pass {
     const buf = this.pool.get(level, this.w, this.h);
     if (shown) this.content(o, buf, 1, 'source-over');
     for (const c of kids) this.node(c, buf, level + 1, kidsHidden);
-    if (o.type !== 'group') {
+    if (!NO_CLIP.includes(o.type)) {
       // children (and effects) only show inside this object's area
       const mask = this.pool.get(level + 1, this.w, this.h);
       this.maskOf(o, mask);
@@ -157,7 +160,7 @@ class Pass {
 
   /** Draws an object's own content (not its children). */
   private content(o: Obj, ctx: AnyCtx, alpha: number, blend: GlobalCompositeOperation) {
-    if (alpha <= 0) return;
+    if (alpha <= 0 || NO_CLIP.includes(o.type) || o.type === 'camera') return;
     ctx.save();
     ctx.globalAlpha = alpha;
     ctx.globalCompositeOperation = blend;
@@ -272,4 +275,38 @@ export function renderExportArea(root: Obj, env: Omit<RenderEnv, 'exporting' | '
   }
   if (x1 < 0) return null;
   return { x0: box.x0 + x0 / s, y0: box.y0 + y0 / s, x1: box.x0 + (x1 + 1) / s, y1: box.y0 + (y1 + 1) / s };
+}
+
+/** The rectangle a Camera shows (doc coords): centre, size and rotation in degrees. */
+export function cameraRect(cam: Obj | null, docW: number, docH: number) {
+  if (!cam) return { cx: docW / 2, cy: docH / 2, w: docW, h: docH, rot: 0 };
+  const w = Math.max(8, cam.props?.w ?? docW);
+  return { cx: docW / 2 + cam.x, cy: docH / 2 + cam.y, w, h: w * docH / docW, rot: cam.props?.rot ?? 0 };
+}
+
+/** Finds the frame's Camera (a child of the Scene or a Default), if any. */
+export function findCamera(root: Obj): Obj | null {
+  for (const c of root.children) for (const k of c.children) if (k.type === 'camera' && k.visible) return k;
+  return null;
+}
+
+/** Matrix that maps what the camera sees onto an output of w × h pixels. */
+export function cameraMatrix(root: Obj, docW: number, docH: number, w: number, h: number): DOMMatrix {
+  const r = cameraRect(findCamera(root), docW, docH);
+  const s = w / r.w;
+  return new DOMMatrix().translate(w / 2, h / 2).scale(s, s).rotate(-r.rot).translate(-r.cx, -r.cy);
+}
+
+/** Renders one animation frame as exported: through its Camera, at w × h. */
+export function renderFrame(root: Obj, env: Omit<RenderEnv, 'exporting' | 'clipToCanvas' | 'stroke' | 'floating'>, w: number, h: number, ctx?: AnyCtx): OffscreenCanvas | null {
+  let c: OffscreenCanvas | null = null;
+  if (!ctx) { c = new OffscreenCanvas(w, h); ctx = c.getContext('2d')!; }
+  ctx.save();
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.fillStyle = '#000';
+  ctx.fillRect(0, 0, w, h);
+  ctx.restore();
+  new Renderer().render(ctx, cameraMatrix(root, env.docW, env.docH, w, h), w, h, root,
+    { ...env, exporting: true, clipToCanvas: true, stroke: null });
+  return c;
 }

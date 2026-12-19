@@ -2,13 +2,16 @@
 
 import {
   Obj, ObjType, DocMeta, DocData, BLEND_NAMES, Blend, makeObj, findObj, findParent, cloneObj, walk, canHaveChildren,
+  FrameRec, OnionSettings, uid,
 } from '../model/types';
-import { TileLayer, TILE, copyTile, tileIsEmpty, parseKey, makeTile, TileCanvas } from '../engine/tiles';
+import { copyForNewFrame, changedPaths, interpolateAround, byId, sceneOf, EASINGS } from '../model/anim';
+import { FrameBox } from './frames';
+import { TileLayer, TILE, copyTile, tileIsEmpty, parseKey, makeTile, TileCanvas, tileId, setTileId, markShared } from '../engine/tiles';
 import { Stroke, PenSettings, BrushDef, BUILTIN_BRUSHES, ERASER, Pt, onTipLoaded, preloadTips } from '../engine/brushes';
 import { brushEditor, allBrushes } from './brushEditor';
 import { floodMask, paintMask, FillPaint } from '../engine/fill';
 import { pointsPath, simplifyStroke, textBounds, EFFECTS, PATH_TYPES, setImageLoadedCallback } from '../engine/objects';
-import { Renderer, RenderEnv, workRect, renderExport, renderExportArea, sampleColor } from '../engine/render';
+import { Renderer, RenderEnv, workRect, renderExport, renderExportArea, sampleColor, renderFrame, cameraRect, findCamera, cameraMatrix } from '../engine/render';
 import { History } from '../engine/history';
 import { store, TileRecord } from '../store/db';
 import { h, toast, popover, prompt, dialog } from './dom';
@@ -69,8 +72,29 @@ function loadSettings(): Settings {
 
 interface TouchInfo { id: number; x: number; y: number; sx: number; sy: number }
 
+/** One frame while the document is open: its tree and the pixels of its Drawings. */
+export interface LiveFrame { id: string; root: Obj; layers: Map<string, TileLayer>; tiles?: FrameRec['tiles'] }
+
+export const DEFAULT_ONION: OnionSettings = {
+  on: true, before: 1, after: 1, opacity: 0.35, colorBefore: '#ff3b3b', colorAfter: '#2bd66a', selectedOnly: false, outline: false,
+};
+
 export class Editor {
   root: Obj;
+  /** Animations: every frame, the current one, playback speed and onion skin. */
+  readonly anim: boolean;
+  frames: LiveFrame[] = [];
+  cur = 0;
+  fps = 12;
+  onion: OnionSettings = { ...DEFAULT_ONION };
+  /** Scene shown in the frame strip and in playback (Scene object id), or null for all. */
+  sceneFilter: string | null = null;
+  playing: { timer: number; list: number[]; pos: number } | null = null;
+  /** Bumped whenever the picture may have changed (onion skin cache). */
+  private treeVersion = 0;
+  private dirtyCanvases = new Set<TileCanvas>();
+  private rawPush!: History['push'];
+  frameBox: FrameBox | null = null;
   layers = new Map<string, TileLayer>();
   selectedId: string;
   settings = loadSettings();
@@ -104,14 +128,25 @@ export class Editor {
 
   // input state
   private stroke: { objId: string; stroke: Stroke; pointerId: number; before: Map<string, TileCanvas | null> } | null = null;
-  private moveDrag: { pointerId: number; start: DOMPoint; objs: { o: Obj; x: number; y: number }[]; moved: boolean } | null = null;
+  private moveDrag: { pointerId: number; start: DOMPoint; objs: { o: Obj; x: number; y: number }[]; moved: boolean; before: Obj } | null = null;
   private pan: { pointerId: number; x: number; y: number; view0: DOMMatrix } | null = null;
   private touches = new Map<number, TouchInfo>();
   private gesture: { t0: number; max: number; moved: boolean; view0: DOMMatrix; a: TouchInfo; b: TouchInfo; active: boolean } | null = null;
   private spaceDown = false;
 
   constructor(public meta: DocMeta, data: DocData, private onExit: () => void) {
+    this.anim = meta.type === 'animation';
     this.root = data.root;
+    if (this.anim) {
+      const recs = data.frames?.length ? data.frames : [{ id: uid(), root: data.root }];
+      this.frames = recs.map((f) => ({ id: f.id, root: f.root, layers: new Map(), tiles: f.tiles }));
+      this.cur = Math.max(0, Math.min(this.frames.length - 1, data.current ?? 0));
+      this.fps = data.fps ?? 12;
+      this.onion = { ...DEFAULT_ONION, ...(data.onion ?? {}) };
+      for (const f of this.frames) walk(f.root, (o) => { if (o.type === 'drawing') f.layers.set(o.id, new TileLayer()); });
+      this.root = this.frames[this.cur].root;
+      this.layers = this.frames[this.cur].layers;
+    }
     this.margin = WORK_MARGIN;
     void data.workMargin;
     this.symCenter = { x: this.meta.width / 2, y: this.meta.height / 2 };
@@ -121,6 +156,14 @@ export class Editor {
     this.selectedId = firstDrawing?.id ?? this.root.id;
     walk(this.root, (o) => { if (o.type === 'drawing' && !this.layers.has(o.id)) this.layers.set(o.id, new TileLayer()); });
     this.history = new History(100, () => this.updateUndoButtons());
+    this.rawPush = this.history.push.bind(this.history);
+    if (this.anim) {
+      // every undo step happens on the frame it was made on: undo jumps back to that frame first
+      this.history.push = (st) => {
+        const fid = this.frames[this.cur].id;
+        this.rawPush({ label: st.label, undo: () => { this.goFrameId(fid); st.undo(); }, redo: () => { this.goFrameId(fid); st.redo(); } });
+      };
+    }
     preloadTips(allBrushes());
     setImageLoadedCallback(() => this.requestRender());
     this.stopTips = onTipLoaded(() => { this.requestRender(); this.refreshTools?.(); });
@@ -151,6 +194,34 @@ export class Editor {
 
   // ---------- loading ----------
   async loadTiles(records: TileRecord[]) {
+    if (this.anim) {
+      // tiles are stored once by id; frames that share a tile point at the same id
+      const byTid = new Map<string, TileCanvas>();
+      await Promise.all(records.map(async (r) => {
+        const bmp = await createImageBitmap(r.blob);
+        const t = makeTile();
+        t.getContext('2d')!.drawImage(bmp, 0, 0);
+        bmp.close();
+        setTileId(t, r.key);
+        byTid.set(r.key, t);
+      }));
+      const uses = new Map<string, number>();
+      for (const f of this.frames) for (const m of Object.values(f.tiles ?? {})) for (const tid of Object.values(m)) uses.set(tid, (uses.get(tid) ?? 0) + 1);
+      for (const f of this.frames) {
+        for (const [objId, m] of Object.entries(f.tiles ?? {})) {
+          const layer = f.layers.get(objId);
+          if (!layer) continue;
+          for (const [k, tid] of Object.entries(m)) {
+            const t = byTid.get(tid);
+            if (!t) continue;
+            if ((uses.get(tid) ?? 0) > 1) markShared(t);
+            layer.tiles.set(k, t);
+          }
+        }
+        delete f.tiles;
+      }
+      return;
+    }
     await Promise.all(records.map(async (r) => {
       const layer = this.layers.get(r.obj);
       if (!layer) return;
@@ -197,19 +268,278 @@ export class Editor {
     const before = cloneObj(this.root);
     const selBefore = this.selectedId;
     fn();
+    void opts;
+    this.commitTree(label, before, selBefore);
+  }
+
+  /** Records the tree as it is now against `before` as one undo step (with keyframes in Animations). */
+  private commitTree(label: string, before: Obj, selBefore: string) {
+    if (this.anim) {
+      const bad = this.animStructureError();
+      if (bad) {
+        this.root = cloneObj(before);
+        this.selectedId = selBefore;
+        toast(bad);
+        this.afterTreeChange();
+        return;
+      }
+    }
+    if (this.anim) {
+      // the Camera stays inside the real canvas (the red outline)
+      const cam = findCamera(this.root);
+      if (cam) {
+        const W = this.meta.width, H = this.meta.height;
+        const w = Math.min(W, Math.max(8, cam.props?.w ?? W)), hh = w * H / W;
+        cam.props = { ...(cam.props ?? {}), w };
+        cam.x = Math.round(Math.max(-(W - w) / 2, Math.min((W - w) / 2, cam.x)));
+        cam.y = Math.round(Math.max(-(H - hh) / 2, Math.min((H - hh) / 2, cam.y)));
+      }
+    }
+    const kfx = this.anim ? this.keyframeSync(before) : null;
     const after = cloneObj(this.root);
     const selAfter = this.selectedId;
-    if (JSON.stringify(before) === JSON.stringify(after) && selBefore === selAfter) return;
-    void opts;
+    if (!kfx && JSON.stringify(before) === JSON.stringify(after) && selBefore === selAfter) return;
     this.history.push({
       label,
-      undo: () => { this.root = cloneObj(before); this.selectedId = selBefore; this.afterTreeChange(); },
-      redo: () => { this.root = cloneObj(after); this.selectedId = selAfter; this.afterTreeChange(); },
+      undo: () => { this.root = cloneObj(before); this.selectedId = selBefore; kfx?.undo(); this.afterTreeChange(); },
+      redo: () => { this.root = cloneObj(after); this.selectedId = selAfter; kfx?.redo(); this.afterTreeChange(); },
     });
     this.afterTreeChange();
   }
 
+  // ---------- animation: frames ----------
+
+  /** In an Animation the Canvas holds only Defaults and one Scene; a Camera sits in one of them. */
+  private animStructureError(): string | null {
+    const kids = this.root.children;
+    if (kids.some((c) => c.type !== 'scene' && c.type !== 'default')) return 'In an Animation the Canvas holds only Defaults and the Scene. Put it inside one of them.';
+    if (kids.filter((c) => c.type === 'scene').length !== 1) return 'Each frame has exactly one Scene';
+    let bad: string | null = null, cams = 0;
+    walk(this.root, (o, par) => {
+      if (o.type === 'scene' || o.type === 'default') { if (par !== this.root) bad = 'Scenes and Defaults stay right under the Canvas'; }
+      if (o.type === 'camera') { cams++; if (!par || (par.type !== 'scene' && par.type !== 'default')) bad = 'The Camera can only be inside the Scene or a Default'; }
+    });
+    if (cams > 1) return 'One Camera per frame';
+    return bad;
+  }
+
+  /**
+   * Keyframes: settings changed on this frame become keyframes here, and the frames between this
+   * keyframe and its neighbours are recalculated. Returns how to undo/redo the other frames.
+   */
+  private keyframeSync(before: Obj) {
+    const bmap = byId(before);
+    const edits: [string, string[]][] = [];
+    walk(this.root, (o) => {
+      const b = bmap.get(o.id);
+      if (!b || o.type === 'canvas' || o.type === 'scene' || o.type === 'default') return;
+      const paths = changedPaths(b, o);
+      if (!paths.length) return;
+      o.kf = [...new Set([...(o.kf ?? []), ...paths])];
+      edits.push([o.id, paths]);
+    });
+    if (!edits.length) return null;
+    this.frames[this.cur].root = this.root;
+    const snap = this.frames.map((f, i) => (i === this.cur ? null : cloneObj(f.root)));
+    const changed = new Set<number>();
+    for (const [id, paths] of edits) for (const p of paths) interpolateAround(this.frames, id, p, this.cur).forEach((i) => changed.add(i));
+    changed.delete(this.cur);
+    if (!changed.size) return null;
+    const ids = [...changed].map((i) => this.frames[i].id);
+    const bef = [...changed].map((i) => snap[i]!);
+    const aft = [...changed].map((i) => cloneObj(this.frames[i].root));
+    this.frameBox?.invalidate(ids);
+    const apply = (roots: Obj[]) => {
+      ids.forEach((fid, k) => { const f = this.frames.find((x) => x.id === fid); if (f && f !== this.frames[this.cur]) f.root = cloneObj(roots[k]); });
+      this.frameBox?.invalidate(ids);
+    };
+    return { undo: () => apply(bef), redo: () => apply(aft) };
+  }
+
+  /** Remembers which tiles of the current frame changed, before leaving it. */
+  private flushDirty() {
+    for (const d of this.dirtyTiles) {
+      const [objId, key] = d.split('|');
+      const t = this.layers.get(objId)?.tiles.get(key);
+      if (t) this.dirtyCanvases.add(t);
+    }
+    if (this.anim) this.dirtyTiles.clear();
+  }
+
+  goFrameId(fid: string) {
+    const i = this.frames.findIndex((f) => f.id === fid);
+    if (i >= 0) this.goFrame(i);
+  }
+
+  goFrame(i: number) {
+    if (!this.anim) return;
+    i = Math.max(0, Math.min(this.frames.length - 1, i));
+    if (i === this.cur && this.frames[i].root === this.root) return;
+    if (this.stroke) this.endStroke(true);
+    this.finishPoints();
+    this.dropFloating();
+    this.outlineFor = null;
+    this.flushDirty();
+    if (this.frames[this.cur]) this.frames[this.cur].root = this.root;
+    this.cur = i;
+    this.root = this.frames[i].root;
+    this.layers = this.frames[i].layers;
+    walk(this.root, (o) => { if (o.type === 'drawing') { this.layerFor(o); this.scheduleThumb(o.id); } });
+    if (!findObj(this.root, this.selectedId)) this.selectedId = (sceneOf(this.root) ?? this.root).id;
+    if (this.objectViewId && !findObj(this.root, this.objectViewId)) this.setObjectView(null);
+    this.treeVersion++;
+    this.renderPanel();
+    this.requestRender();
+    this.frameBox?.refresh();
+  }
+
+  /** Frame indices shown in the strip and played (one scene or all). */
+  visibleFrames(): number[] {
+    const out: number[] = [];
+    this.frames.forEach((f, i) => { if (!this.sceneFilter || sceneOf(f.root)?.id === this.sceneFilter) out.push(i); });
+    return out.length ? out : this.frames.map((_, i) => i);
+  }
+
+  private syncCur() { if (this.anim) this.frames[this.cur].root = this.root; }
+
+  private insertFrame(f: LiveFrame, at: number, label: string) {
+    const from = this.frames[this.cur].id;
+    const doIt = () => { this.frames.splice(at, 0, f); this.cur = this.frames.indexOf(this.frames.find((x) => x.id === from)!); this.goFrame(at); this.markDirty(); };
+    const undo = () => { this.syncCur(); const i = this.frames.indexOf(f); if (i < 0) return; this.flushDirty(); this.frames.splice(i, 1); this.cur = -1; this.goFrame(Math.max(0, this.frames.findIndex((x) => x.id === from))); this.markDirty(); };
+    this.syncCur();
+    doIt();
+    this.rawPush({ label, undo, redo: () => { this.syncCur(); doIt(); } });
+  }
+
+  /** New frame: a copy of the last frame, added at the end. */
+  addFrame() {
+    if (this.playing) this.stopPlay();
+    this.syncCur();
+    const last = this.frames[this.frames.length - 1];
+    const root = copyForNewFrame(last.root, null);
+    this.insertFrame(this.frameFrom(root, last), this.frames.length, 'New frame');
+  }
+
+  /** New scene: a fresh frame with the same Defaults and an empty Scene. */
+  addScene() {
+    if (this.playing) this.stopPlay();
+    this.syncCur();
+    const last = this.frames[this.frames.length - 1];
+    const names = new Set(this.frames.map((f) => sceneOf(f.root)?.name));
+    let n = 1;
+    while (names.has('Scene ' + n)) n++;
+    const scene = makeObj('scene', 'Scene ' + n);
+    scene.children.push(makeObj('drawing', 'Drawing 1'));
+    const root = copyForNewFrame(last.root, scene);
+    this.insertFrame(this.frameFrom(root, last), this.frames.length, 'New scene');
+    this.selectedId = scene.children[0].id;
+    this.renderPanel();
+    toast(`${scene.name} started`);
+  }
+
+  /** A frame for `root`, sharing the pixels of the drawings it took from `src`. */
+  private frameFrom(root: Obj, src: LiveFrame): LiveFrame {
+    const layers = new Map<string, TileLayer>();
+    walk(root, (o) => {
+      if (o.type !== 'drawing') return;
+      const l = src.layers.get(o.id);
+      layers.set(o.id, l ? l.share() : new TileLayer());
+    });
+    return { id: uid(), root, layers };
+  }
+
+  deleteFrame(i = this.cur) {
+    if (this.frames.length <= 1) { toast('An Animation needs at least one frame'); return; }
+    if (this.playing) this.stopPlay();
+    this.syncCur();
+    const f = this.frames[i];
+    const doIt = () => {
+      this.syncCur(); this.flushDirty();
+      const k = this.frames.indexOf(f);
+      this.frames.splice(k, 1);
+      this.cur = -1;
+      this.goFrame(Math.min(k, this.frames.length - 1));
+      this.markDirty();
+    };
+    const undo = () => {
+      this.syncCur(); this.flushDirty();
+      this.frames.splice(i, 0, f);
+      this.cur = -1;
+      this.goFrame(i);
+      this.markDirty();
+    };
+    doIt();
+    this.rawPush({ label: 'Delete frame', undo, redo: doIt });
+  }
+
+  moveFrame(from: number, to: number) {
+    if (from === to) return;
+    this.syncCur();
+    const f = this.frames[from];
+    const curId = this.frames[this.cur].id;
+    const apply = (a: number, b: number) => {
+      this.syncCur();
+      const [x] = this.frames.splice(a, 1);
+      this.frames.splice(b, 0, x);
+      this.cur = this.frames.findIndex((y) => y.id === curId);
+      this.root = this.frames[this.cur].root;
+      this.layers = this.frames[this.cur].layers;
+      this.frameBox?.refresh();
+      this.markDirty();
+      this.requestRender();
+    };
+    void f;
+    apply(from, to);
+    this.rawPush({ label: 'Move frame', undo: () => apply(to, from), redo: () => apply(from, to) });
+  }
+
+  setFps(v: number) { this.fps = Math.max(1, Math.min(60, Math.round(v))); this.markDirty(); }
+
+  play() {
+    if (!this.anim || this.playing) return;
+    this.syncCur();
+    if (this.stroke) this.endStroke(true);
+    this.dropFloating();
+    const list = this.visibleFrames();
+    let pos = list.indexOf(this.cur);
+    if (pos < 0) pos = 0;
+    this.playing = { timer: 0, list, pos };
+    const tick = () => {
+      if (!this.playing) return;
+      this.playing.pos = (this.playing.pos + 1) % this.playing.list.length;
+      this.requestRender();
+      this.frameBox?.refresh();
+      this.playing.timer = window.setTimeout(tick, 1000 / this.fps);
+    };
+    this.playing.timer = window.setTimeout(tick, 1000 / this.fps);
+    this.el.classList.add('playing');
+    this.requestRender();
+    this.frameBox?.refresh();
+  }
+
+  stopPlay() {
+    if (!this.playing) return;
+    const p = this.playing;
+    clearTimeout(p.timer);
+    this.playing = null;
+    this.el.classList.remove('playing');
+    this.goFrame(p.list[p.pos]);
+    this.requestRender();
+    this.frameBox?.refresh();
+  }
+
+  /** Index of the frame on screen (the playing one during playback). */
+  shownFrame() { return this.playing ? this.playing.list[this.playing.pos] : this.cur; }
+
+  /** Small picture of a frame, as exported (through its Camera). */
+  drawFrameThumb(i: number, ctx: CanvasRenderingContext2D, w: number, hh: number) {
+    const f = this.frames[i];
+    const root = i === this.cur ? this.root : f.root;
+    renderFrame(root, { ...this.envNoStroke(), layers: f.layers }, w, hh, ctx);
+  }
+
   private afterTreeChange() {
+    if (this.anim) this.frames[this.cur].root = this.root;
     walk(this.root, (o) => { if (o.type === 'drawing') this.layerFor(o); });
     if (!findObj(this.root, this.selectedId)) this.selectedId = this.root.id;
     if (this.objectViewId) {
@@ -222,6 +552,8 @@ export class Editor {
   }
 
   markDirty() {
+    this.treeVersion++;
+    if (this.anim) this.frameBox?.invalidate([this.frames[this.cur].id]);
     this.docDirty = true;
     clearTimeout(this.saveTimer);
     this.saveTimer = window.setTimeout(() => this.save(), 1500);
@@ -232,7 +564,7 @@ export class Editor {
     const top = h('div', { class: 'topbar' });
     const backBtn = h('button', { class: 'tb-btn', title: 'Library', html: icons.back, onclick: () => this.exit() });
     const title = h('button', { class: 'doc-title', onclick: () => this.renameDoc() },
-      h('span', { class: 'dt-name' }, this.meta.name), h('span', { class: 'dt-sub' }, `Canvas · ${this.meta.width} × ${this.meta.height} px`));
+      h('span', { class: 'dt-name' }, this.meta.name), h('span', { class: 'dt-sub' }, `${this.anim ? 'Animation' : 'Canvas'} · ${this.meta.width} × ${this.meta.height} px`));
     const caret = '<svg class="caret" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round"><path d="M6 9l6 6 6-6"/></svg>';
     this.toolBtns.move = h('button', { class: 'tb-btn', title: 'Move (V) · tap an object to select it', html: icons.move, onclick: () => this.setTool(this.settings.tool === 'move' ? 'pen' : 'move') });
     this.toolBtns.lasso = h('button', { class: 'tb-btn', title: 'Lasso (L) · draw around part of a Drawing, then drag it', html: icons.lasso, onclick: () => this.setTool(this.settings.tool === 'lasso' ? 'pen' : 'lasso') });
@@ -297,8 +629,21 @@ export class Editor {
       h('button', { class: 'oa-btn danger', title: 'Delete', html: icons.trash, onclick: () => this.deleteSelected() }),
     );
     const panel = h('div', { class: 'panel' }, this.paramBox, h('div', { class: 'panel-head' }, 'Objects'), this.panelList, actions);
+    let framesBtn: HTMLElement | null = null;
+    if (this.anim) {
+      const setOpen = (open: boolean) => {
+        this.frameBox!.el.style.display = open ? '' : 'none';
+        framesBtn!.classList.toggle('active', open);
+        localStorage.setItem('sketchapp.framebox', open ? '1' : '0');
+      };
+      framesBtn = h('button', { class: 'tb-btn', title: 'Frames box', html: icons.frames, onclick: () => setOpen(this.frameBox!.el.style.display === 'none') });
+      this.frameBox = new FrameBox(this, () => setOpen(false));
+      panel.prepend(this.frameBox.el);
+      setOpen(localStorage.getItem('sketchapp.framebox') !== '0');
+      top.querySelector('.tb-right')!.prepend(framesBtn);
+    }
 
-    this.el = h('div', { class: 'editor' }, top, h('div', { class: 'editor-body' }, tools, this.stageWrap, panel));
+    this.el = h('div', { class: 'editor' + (this.anim ? ' anim' : '') }, top, h('div', { class: 'editor-body' }, tools, this.stageWrap, panel));
     parent.append(this.el);
 
     this.bindInput();
@@ -389,6 +734,7 @@ export class Editor {
     ctx.globalCompositeOperation = 'source-over';
     ctx.fillStyle = '#141518';
     ctx.fillRect(0, 0, w, hh);
+    if (this.anim && (this.playing || this.exportView)) { this.drawCameraView(ctx, w, hh, dpr); return; }
     const m = new DOMMatrix().scale(dpr, dpr).multiply(this.view);
     const env = this.env();
     const wr = workRect(env);
@@ -411,6 +757,7 @@ export class Editor {
 
     const root = this.objectViewId ? this.isolatedTree(this.objectViewId) : this.solo ? this.soloTree() : this.root;
     this.renderer.render(ctx, m, w, hh, root, env);
+    if (this.anim && this.onion.on && !this.objectViewId) this.drawOnion(ctx, m, w, hh);
 
     ctx.setTransform(m);
     const scale = Math.hypot(m.a, m.b);
@@ -435,12 +782,142 @@ export class Editor {
     this.zoomLabel.textContent = Math.round(Math.hypot(this.view.a, this.view.b) * 100) + '%';
   }
 
+  /** Playback and the Export view in Animations: only what the Camera sees, fitted to the screen. */
+  private drawCameraView(ctx: CanvasRenderingContext2D, w: number, hh: number, dpr: number) {
+    const i = this.shownFrame();
+    const f = this.frames[i];
+    const root = i === this.cur ? this.root : f.root;
+    const pad = (this.exportView ? 24 : 16) * dpr;
+    const W = this.meta.width, H = this.meta.height;
+    const s = Math.min((w - pad * 2) / W, (hh - pad * 2) / H);
+    const ow = Math.round(W * s), oh = Math.round(H * s);
+    const ox = Math.round((w - ow) / 2), oy = Math.round((hh - oh) / 2);
+    ctx.save();
+    ctx.beginPath(); ctx.rect(ox, oy, ow, oh); ctx.clip();
+    ctx.fillStyle = '#000'; ctx.fillRect(ox, oy, ow, oh);
+    const m = new DOMMatrix().translate(ox, oy).multiply(cameraMatrix(root, W, H, ow, oh));
+    this.renderer.render(ctx, m, w, hh, root, { ...this.envNoStroke(), layers: f.layers, exporting: true, clipToCanvas: true, stroke: null });
+    ctx.restore();
+    this.zoomLabel.textContent = this.playing ? `${i + 1} / ${this.frames.length}` : Math.round(s / dpr * 100) + '%';
+  }
+
+  private onionCache: { key: string; canvas: OffscreenCanvas } | null = null;
+
+  /** Onion skin: earlier and later frames, tinted, over the current one. Only what changed shows. */
+  private drawOnion(ctx: CanvasRenderingContext2D, m: DOMMatrix, w: number, hh: number) {
+    const o = this.onion;
+    // onion skin stays inside the current scene
+    const sid = sceneOf(this.root)?.id;
+    const list = this.visibleFrames().filter((i) => sceneOf(this.frames[i].root)?.id === sid);
+    const pos = list.indexOf(this.cur);
+    if (pos < 0) return;
+    const picks: { i: number; tint: string; a: number }[] = [];
+    for (let k = 1; k <= o.before; k++) if (pos - k >= 0) picks.push({ i: list[pos - k], tint: o.colorBefore, a: o.opacity * (1 - (k - 1) / (o.before + 1)) });
+    for (let k = 1; k <= o.after; k++) if (pos + k < list.length) picks.push({ i: list[pos + k], tint: o.colorAfter, a: o.opacity * (1 - (k - 1) / (o.after + 1)) });
+    if (!picks.length) return;
+    const key = [m.toString(), w, hh, this.treeVersion, this.cur, JSON.stringify(o), this.selectedId, picks.map((p) => this.frames[p.i].id).join()].join('|');
+    if (this.onionCache?.key !== key) {
+      const out = new OffscreenCanvas(w, hh);
+      const octx = out.getContext('2d')!;
+      const cur = byId(this.root);
+      const curSig = (id: string) => { const c = cur.get(id); return c ? this.objSig(c, this.layers) : null; };
+      let only: Set<string> | null = null;
+      if (o.selectedOnly && this.selected.type !== 'canvas') { only = new Set(); walk(this.selected, (c) => only!.add(c.id)); }
+      for (const p of picks) {
+        const f = this.frames[p.i];
+        const ghost = cloneObj(f.root);
+        walk(ghost, (g) => {
+          if (g.type === 'canvas' || g.type === 'scene' || g.type === 'default') return;
+          const same = curSig(g.id) === this.objSig(g, f.layers);
+          const out = g.noOnion || (only && !only.has(g.id));
+          if (same || out) g.visible = false; else g.ignoreParentHide = true;
+        });
+        const layer = new OffscreenCanvas(w, hh);
+        const lctx = layer.getContext('2d')!;
+        new Renderer().render(lctx, m, w, hh, ghost, { ...this.envNoStroke(), layers: f.layers, exporting: true, clipToCanvas: false, stroke: null });
+        if (o.outline) {
+          // thin outline of the ghost's edges: the shape minus itself shifted inward
+          const inner = new OffscreenCanvas(w, hh), ic = inner.getContext('2d')!;
+          ic.drawImage(layer, 0, 0);
+          lctx.globalCompositeOperation = 'source-in';
+          lctx.fillStyle = p.tint; lctx.fillRect(0, 0, w, hh);
+          const ring = new OffscreenCanvas(w, hh), rc = ring.getContext('2d')!;
+          for (const [dx, dy] of [[-1.5, 0], [1.5, 0], [0, -1.5], [0, 1.5]]) rc.drawImage(layer, dx, dy);
+          rc.globalCompositeOperation = 'destination-out';
+          rc.drawImage(inner, 0, 0);
+          octx.globalAlpha = Math.min(1, p.a * 2.2);
+          octx.drawImage(ring, 0, 0);
+        } else {
+          lctx.globalCompositeOperation = 'source-in';
+          lctx.fillStyle = p.tint; lctx.fillRect(0, 0, w, hh);
+          octx.globalAlpha = p.a;
+          octx.drawImage(layer, 0, 0);
+        }
+      }
+      this.onionCache = { key, canvas: out };
+    }
+    ctx.save();
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.drawImage(this.onionCache.canvas, 0, 0);
+    ctx.restore();
+  }
+
+  /** Identity of an object's look on a frame (settings, and for Drawings the very same tiles). */
+  private objSig(o: Obj, layers: Map<string, TileLayer>): string {
+    const { children: _c, kf: _k, ease: _e, collapsed: _co, ...rest } = o;
+    void _c; void _k; void _e; void _co;
+    let s = JSON.stringify(rest);
+    if (o.type === 'drawing') {
+      const l = layers.get(o.id);
+      if (l) { s += '|'; for (const [k, t] of l.tiles) s += k + ':' + this.canvasTag(t) + ';'; }
+    }
+    return s;
+  }
+  private canvasTags = new WeakMap<TileCanvas, number>();
+  private canvasTagN = 0;
+  private canvasTag(t: TileCanvas) { let n = this.canvasTags.get(t); if (n === undefined) { n = ++this.canvasTagN; this.canvasTags.set(t, n); } return n; }
+
+  /** Camera outline (and its onion positions). Never exported. */
+  private drawCameraGuide(ctx: CanvasRenderingContext2D, px: number) {
+    const W = this.meta.width, H = this.meta.height;
+    const rectPath = (cam: Obj) => {
+      const r = cameraRect(cam, W, H);
+      ctx.save();
+      ctx.translate(r.cx, r.cy); ctx.rotate((r.rot * Math.PI) / 180);
+      ctx.strokeRect(-r.w / 2, -r.h / 2, r.w, r.h);
+      return r;
+    };
+    if (this.onion.on) {
+      const sid = sceneOf(this.root)?.id;
+      const list = this.visibleFrames().filter((i) => sceneOf(this.frames[i].root)?.id === sid), pos = list.indexOf(this.cur);
+      for (const [d, col] of [[-1, this.onion.colorBefore], [1, this.onion.colorAfter]] as const) {
+        const f = this.frames[list[pos + d]];
+        const c = f && findCamera(f.root);
+        if (!c) continue;
+        ctx.strokeStyle = col; ctx.globalAlpha = 0.6; ctx.lineWidth = 1.5 * px; ctx.setLineDash([]);
+        rectPath(c); ctx.restore();
+        ctx.globalAlpha = 1;
+      }
+    }
+    const cam = findCamera(this.root);
+    if (!cam) return;
+    const sel = this.selectedId === cam.id;
+    ctx.strokeStyle = sel ? '#4C8DFF' : '#FFC24C'; ctx.lineWidth = 2 * px; ctx.setLineDash([10 * px, 6 * px]);
+    const r = rectPath(cam);
+    ctx.setLineDash([]);
+    ctx.fillStyle = sel ? '#4C8DFF' : '#FFC24C';
+    ctx.font = `${12 * px}px Inter, system-ui, sans-serif`;
+    ctx.fillText('Camera', -r.w / 2 + 6 * px, -r.h / 2 - 6 * px);
+    ctx.restore();
+  }
+
   /** Symmetry and perspective guides, lasso outline, draw-by-points markers. Never exported. */
   private drawGuides(ctx: CanvasRenderingContext2D, m: DOMMatrix, scale: number, dpr: number, wr: { x: number; y: number; w: number; h: number }) {
     const px = dpr / scale; // one screen pixel in doc units
     const big = Math.max(wr.w, wr.h) * 3;
     ctx.save();
     ctx.setTransform(m);
+    if (this.anim) this.drawCameraGuide(ctx, px);
     const dot = (x: number, y: number, r: number, fill: string) => {
       ctx.beginPath(); ctx.arc(x, y, r * px, 0, Math.PI * 2); ctx.fillStyle = fill; ctx.fill();
       ctx.lineWidth = 2 * px; ctx.strokeStyle = '#fff'; ctx.stroke();
@@ -824,7 +1301,7 @@ export class Editor {
   // ---------- input ----------
   private bindInput() {
     const s = this.stage;
-    s.addEventListener('pointerdown', (e) => this.onDown(e));
+    s.addEventListener('pointerdown', (e) => { if (this.playing) { this.stopPlay(); return; } this.onDown(e); });
     s.addEventListener('pointermove', (e) => this.onMove(e));
     s.addEventListener('pointerup', (e) => this.onUp(e));
     s.addEventListener('pointercancel', (e) => this.onUp(e, true));
@@ -851,7 +1328,7 @@ export class Editor {
   private onVis() { if (document.visibilityState === 'hidden') this.save(); }
 
   private onKey(e: KeyboardEvent) {
-    if ((e.target as HTMLElement)?.tagName === 'INPUT' || (e.target as HTMLElement)?.tagName === 'SELECT') return;
+    if (['INPUT', 'SELECT', 'TEXTAREA'].includes((e.target as HTMLElement)?.tagName)) return;
     const k = e.key.toLowerCase();
     if ((e.ctrlKey || e.metaKey) && k === 'z') { e.preventDefault(); e.shiftKey ? this.redo() : this.undo(); return; }
     if ((e.ctrlKey || e.metaKey) && k === 'y') { e.preventDefault(); this.redo(); return; }
@@ -865,7 +1342,10 @@ export class Editor {
     else if (k === 'l') this.setTool('lasso');
     else if (k === 's') this.setTool('shape');
     else if (k === 'g') this.setTool('fill');
+    else if (k === 'enter' && this.anim && !this.floating && !this.pointsDraft) { if (this.playing) this.stopPlay(); else this.play(); }
     else if (k === 'enter') { this.finishPoints(); this.dropFloating(); }
+    else if (this.anim && (k === 'arrowleft' || k === ',')) this.frameBox?.step(-1);
+    else if (this.anim && (k === 'arrowright' || k === '.')) this.frameBox?.step(1);
     else if (k === '0') this.fit();
     else if (k === 'escape' && (this.floating || this.pointsDraft || this.outlineFor)) { this.dropFloating(); this.finishPoints(); this.outlineFor = null; }
     else if (k === 'escape' && this.exportView) this.setExportView(false);
@@ -1472,7 +1952,13 @@ export class Editor {
 
   // Move tool: tap selects the object under the pen; drag moves the selected object.
   private startMove(e: PointerEvent, d: DOMPoint) {
-    const hit = this.hitTest(d.x, d.y);
+    const insideCam = (() => {
+      if (this.selected.type !== 'camera') return false;
+      const r = cameraRect(this.selected, this.meta.width, this.meta.height);
+      const p = new DOMPoint(d.x - r.cx, d.y - r.cy).matrixTransform(new DOMMatrix().rotate(-r.rot));
+      return Math.abs(p.x) <= r.w / 2 && Math.abs(p.y) <= r.h / 2;
+    })();
+    const hit = insideCam ? null : this.hitTest(d.x, d.y);
     if (hit && hit.id !== this.selectedId && !this.isInside(hit, this.selected)) {
       this.selectedId = hit.id;
       this.renderPanel();
@@ -1482,7 +1968,7 @@ export class Editor {
     const objs: { o: Obj; x: number; y: number }[] = [];
     walk(o, (c) => { if (c.type !== 'canvas' && c.type !== 'effect') objs.push({ o: c, x: c.x, y: c.y }); });
     if (!objs.length) { this.requestRender(); return; }
-    this.moveDrag = { pointerId: e.pointerId, start: d, objs, moved: false };
+    this.moveDrag = { pointerId: e.pointerId, start: d, objs, moved: false, before: cloneObj(this.root) };
     this.requestRender();
   }
 
@@ -1496,15 +1982,7 @@ export class Editor {
     const md = this.moveDrag!;
     this.moveDrag = null;
     if (!md.moved) return;
-    const before = md.objs.map((it) => ({ id: it.o.id, x: it.x, y: it.y }));
-    const after = md.objs.map((it) => ({ id: it.o.id, x: it.o.x, y: it.o.y }));
-    const apply = (list: { id: string; x: number; y: number }[]) => {
-      for (const it of list) { const o = findObj(this.root, it.id); if (o) { o.x = it.x; o.y = it.y; } }
-      this.markDirty();
-      this.requestRender();
-    };
-    this.history.push({ label: 'Move', undo: () => apply(before), redo: () => apply(after) });
-    this.markDirty();
+    this.pushTreeStep(md.before, 'Move');
   }
 
   /** Topmost visible Drawing with paint at a document point. */
@@ -1621,6 +2099,7 @@ export class Editor {
 
   // ---------- objects panel ----------
   renderPanel() {
+    this.frameBox?.refresh();
     const rows: HTMLElement[] = [];
     const sel = this.selectedId;
     const addRows = (o: Obj, depth: number, parentHidden: boolean) => {
@@ -1705,15 +2184,7 @@ export class Editor {
 
   /** Records a tree change made outside change() (handles, outlines) as one undo step. */
   private pushTreeStep(before: Obj, label: string) {
-    const after = cloneObj(this.root);
-    if (JSON.stringify(before) === JSON.stringify(after)) return;
-    const sel = this.selectedId;
-    this.history.push({
-      label,
-      undo: () => { this.root = cloneObj(before); this.selectedId = sel; this.afterTreeChange(); },
-      redo: () => { this.root = cloneObj(after); this.selectedId = sel; this.afterTreeChange(); },
-    });
-    this.afterTreeChange();
+    this.commitTree(label, before, this.selectedId);
   }
 
   private outlineDown(e: PointerEvent, d: DOMPoint) {
@@ -1757,7 +2228,7 @@ export class Editor {
   /** Default settings for a new object of a type. */
   private newObjOf(type: ObjType): Obj | null {
     const W = this.meta.width, H = this.meta.height, col = this.settings.color;
-    const names: Record<string, string> = { drawing: 'Drawing', color: 'Color', group: 'Group', shape: 'Shape', cutout: 'Cutout', line: 'Line', gradient: 'Gradient', image: 'Image', pattern: 'Pattern', noise: 'Noise', text: 'Text', effect: 'Effect', hatching: 'Hatching', fractal: 'Fractal' };
+    const names: Record<string, string> = { drawing: 'Drawing', color: 'Color', group: 'Group', shape: 'Shape', cutout: 'Cutout', line: 'Line', gradient: 'Gradient', image: 'Image', pattern: 'Pattern', noise: 'Noise', text: 'Text', effect: 'Effect', hatching: 'Hatching', fractal: 'Fractal', default: 'Default', camera: 'Camera' };
     const o = makeObj(type, this.nextName(names[type] ?? type));
     // a default outline in the middle of what is on screen
     const r = this.stage.getBoundingClientRect();
@@ -1775,6 +2246,7 @@ export class Editor {
       case 'effect': o.props = { effect: 'bw', amount: 40, size: 12, levels: 4, dither: 'none', groups: 3, coloring: 'greys', threshold: 40, color: '#ff8a3c' }; break;
       case 'text': o.props = { text: 'Text', size: Math.round(H / 8), font: 'sans', color: col, align: 'left', bold: false, italic: false }; o.x = Math.round(c.x - H / 6); o.y = Math.round(c.y - H / 16); break;
       case 'pattern': o.props = { scale: 1 }; break;
+      case 'camera': o.props = { w: Math.round(W * 0.8), rot: 0 }; o.name = 'Camera'; break;
     }
     return o;
   }
@@ -1798,9 +2270,20 @@ export class Editor {
       if (!t) return;
       o.props!.text = t;
     }
+    if (this.anim && type === 'camera' && findCamera(this.root)) { toast('There is already a Camera in this frame'); return; }
     this.change('Add ' + type, () => {
       const s = this.selected;
-      if (inside || s.type === 'canvas' || s.type === 'group') { s.children.push(o); s.collapsed = false; }
+      if (this.anim && (type === 'default' || type === 'camera' || s.type === 'canvas')) {
+        // Animations: Defaults sit right under the Canvas, above the Scene; everything else goes in the Scene or a Default
+        const scene = sceneOf(this.root)!;
+        if (type === 'default') {
+          const top = s.type === 'default' || s.type === 'scene' ? s : (this.root.children.find((c) => this.isInside(s, c)) ?? scene);
+          this.root.children.splice(this.root.children.indexOf(top), 0, o);
+        } else {
+          const host = s.type === 'default' ? s : type === 'camera' ? (this.root.children.find((c) => c.type === 'default' && this.isInside(s, c)) ?? scene) : scene;
+          host.children.push(o); host.collapsed = false;
+        }
+      } else if (inside || s.type === 'canvas' || s.type === 'group' || s.type === 'scene' || s.type === 'default') { s.children.push(o); s.collapsed = false; }
       else {
         const p = findParent(this.root, s.id) ?? this.root;
         p.children.splice(p.children.indexOf(s) + 1, 0, o);
@@ -1968,7 +2451,18 @@ export class Editor {
   private async renameObj(o: Obj) {
     if (o.type === 'canvas' || o.isBackground) { toast(o.type === 'canvas' ? 'The Canvas can’t be renamed' : 'Background color can’t be renamed'); return; }
     const n = await prompt('Rename object', o.name, 'Rename');
-    if (n) this.change('Rename', () => { o.name = n; });
+    if (!n) return;
+    if (o.type === 'scene') {
+      if (this.frames.some((f) => { const sc = sceneOf(f.root); return sc && sc.id !== o.id && sc.name === n; })) { toast('Another scene already has that name'); return; }
+      this.syncCur();
+      const old = this.frames.map((f) => sceneOf(f.root)?.id === o.id ? f : null).filter(Boolean) as LiveFrame[];
+      const prev = o.name;
+      const apply = (name: string) => { for (const f of old) { const sc = f === this.frames[this.cur] ? sceneOf(this.root) : sceneOf(f.root); if (sc) sc.name = name; } this.renderPanel(); this.frameBox?.refresh(); this.markDirty(); };
+      apply(n);
+      this.rawPush({ label: 'Rename scene', undo: () => apply(prev), redo: () => apply(n) });
+      return;
+    }
+    this.change('Rename', () => { o.name = n; });
   }
 
   private nextName(base: string) {
@@ -1987,6 +2481,7 @@ export class Editor {
       ['Fills', [['color', 'Color'], ['gradient', 'Gradient'], ['pattern', 'Pattern'], ['noise', 'Noise'], ['hatching', 'Hatching'], ['fractal', 'Fractal']]],
       ['Changes', [['effect', 'Effect']]],
     ];
+    if (this.anim) groups.push(['Animation', [['default', 'Default'], ['camera', 'Camera']]]);
     const canInside = sel.type !== 'canvas' && sel.type !== 'group' && canHaveChildren(sel);
     let inside = sel.type === 'canvas' || sel.type === 'group';
     const where = h('div', { class: 'seg add-where' });
@@ -2002,7 +2497,7 @@ export class Editor {
         h('div', { class: 'add-grid' }, ...items.map(([t, label]) =>
           h('button', { class: 'add-item', onclick: () => { close(); this.addObject(t, inside); } },
             h('span', { class: 'mi-ic', html: typeIcon(t, t === 'color' ? this.settings.color : undefined) }), label))))),
-      h('p', { class: 'pm-note' }, '3D objects, Material, Particle, Camera, Sound and the animation objects come with the 3D view and animations.'),
+      h('p', { class: 'pm-note' }, this.anim ? '3D objects, Material, Particle, Sound and Transition come later.' : '3D objects, Material and Particle come with the 3D view.'),
     );
     close = popover(anchor, box, 'left');
   }
@@ -2010,6 +2505,8 @@ export class Editor {
   private duplicateSelected() {
     const s = this.selected;
     if (s.type === 'canvas') { toast('The Canvas can’t be duplicated'); return; }
+    if (s.type === 'scene') { toast('Each frame has one Scene. Use New scene in the Frames box.'); return; }
+    if (s.type === 'camera') { toast('One Camera per frame'); return; }
     const copy = cloneObj(s, true);
     copy.name = s.name + ' copy';
     copy.isBackground = false;
@@ -2034,6 +2531,7 @@ export class Editor {
   private deleteSelected() {
     const s = this.selected;
     if (s.type === 'canvas') { toast('The Canvas can’t be deleted'); return; }
+    if (s.type === 'scene') { toast('The Scene can’t be deleted (it can be renamed)'); return; }
     let lockedInside: Obj | null = this.lockedBy(s);
     walk(s, (c) => { if (!lockedInside && c.locked) lockedInside = c; });
     if (lockedInside) { toast(`“${(lockedInside as Obj).name}” is locked`); return; }
@@ -2070,7 +2568,7 @@ export class Editor {
   private removeParent() {
     const s = this.selected;
     const p = findParent(this.root, s.id);
-    if (!p || p.type === 'canvas') { toast('This object has no parent that can be removed'); return; }
+    if (!p || p.type === 'canvas' || p.type === 'scene' || p.type === 'default') { toast(p && p.type !== 'canvas' ? `The ${p.type === 'scene' ? 'Scene' : 'Default'} can’t be removed this way` : 'This object has no parent that can be removed'); return; }
     const gp = findParent(this.root, p.id)!;
     this.change('Remove parent', () => {
       const i = gp.children.indexOf(p);
@@ -2106,6 +2604,7 @@ export class Editor {
         h('div', { class: 'param-line' }, h('span', {}, 'Size'), h('span', { class: 'pv' }, `${this.meta.width} × ${this.meta.height} px`)),
         h('div', { class: 'param-line' }, h('span', {}, 'Working area'), h('span', { class: 'pv' }, '70% past each edge')),
       );
+      if (this.anim) box.append(h('p', { class: 'pm-note' }, 'In an Animation the Canvas holds Defaults (they last across scenes) and the Scene (this scene only).'));
       return;
     }
 
@@ -2147,10 +2646,70 @@ export class Editor {
       toggle('Cannot be hidden by parent', o.ignoreParentHide, (v) => this.change('Cannot be hidden by parent', () => { o.ignoreParentHide = v; })),
       lockLine,
     );
+    if (this.anim) this.animParams(o, box);
     const par = findParent(this.root, o.id);
-    if (par && par.type !== 'canvas') {
+    if (par && par.type !== 'canvas' && par.type !== 'scene' && par.type !== 'default') {
       box.append(h('button', { class: 'btn small full', title: `Removes “${par.name}” only; what was inside it moves up one level`, onclick: () => this.removeParent() }, `Remove parent (“${par.name}”)`));
     }
+  }
+
+  /** Animation settings of an object: keyframes here, easing, don't copy, onion skin. */
+  private animParams(o: Obj, box: HTMLElement) {
+    if (o.type === 'canvas') return;
+    if (o.type === 'scene') {
+      const n = this.frames.filter((f) => sceneOf(f.root)?.id === o.id).length;
+      box.append(h('div', { class: 'param-line' }, h('span', {}, 'Frames in this scene'), h('span', { class: 'pv' }, String(n))));
+      return;
+    }
+    const names: Record<string, string> = { x: 'Position X', y: 'Position Y', opacity: 'Opacity', color: 'Colour' };
+    const label = (p: string) => names[p] ?? (p === 'props.points' ? 'Outline' : p === 'props.w' && o.type === 'camera' ? 'Size' : p.replace('props.', ''));
+    if (o.kf?.length) {
+      const sec = h('div', { class: 'kf-box' },
+        h('div', { class: 'kf-head' }, h('span', { class: 'kf-dia' }), 'Keyframe on this frame'),
+        h('div', { class: 'kf-list' }, o.kf.map(label).join(', ')));
+      const cur = o.ease?.[o.kf[0]] ?? 'linear';
+      const sel = h('select', { class: 'param-select' }, ...EASINGS.map(([k, n]) => h('option', { value: k, selected: k === cur }, n)));
+      sel.addEventListener('change', () => {
+        const before = cloneObj(this.root);
+        o.ease = { ...(o.ease ?? {}) };
+        for (const p of o.kf!) o.ease[p] = sel.value;
+        this.reinterpolate(o, before, 'Easing');
+      });
+      sec.append(h('div', { class: 'param-line' }, h('span', {}, 'Easing to the next keyframe'), sel),
+        h('button', { class: 'btn small full', onclick: () => {
+          const before = cloneObj(this.root);
+          const paths = o.kf!;
+          delete o.kf; delete o.ease;
+          this.reinterpolate(o, before, 'Remove keyframe', paths);
+        } }, 'Remove keyframe here'));
+      box.append(sec);
+    }
+    box.append(
+      toggle('Don’t copy to next frame', !!o.noCopy, (v) => this.change('Don’t copy to next frame', () => { o.noCopy = v; })),
+      toggle('Leave out of onion skin', !!o.noOnion, (v) => this.change('Onion skin', () => { o.noOnion = v; })),
+    );
+  }
+
+  /** After easing or a removed keyframe: recalculates the frames around this one, as one undo step. */
+  private reinterpolate(o: Obj, before: Obj, label: string, paths?: string[]) {
+    this.syncCur();
+    const snap = this.frames.map((f) => cloneObj(f.root));
+    const ps = paths ?? o.kf ?? [];
+    const changed = new Set<number>();
+    for (const p of ps) interpolateAround(this.frames, o.id, p, this.cur).forEach((i) => changed.add(i));
+    changed.delete(this.cur);
+    const ids = [...changed].map((i) => this.frames[i].id);
+    const bef = [...changed].map((i) => snap[i]), aft = [...changed].map((i) => cloneObj(this.frames[i].root));
+    const after = cloneObj(this.root);
+    const apply = (roots: Obj[], mine: Obj) => {
+      this.root = cloneObj(mine);
+      ids.forEach((fid, k) => { const f = this.frames.find((x) => x.id === fid); if (f) f.root = cloneObj(roots[k]); });
+      this.frameBox?.invalidate(ids);
+      this.afterTreeChange();
+    };
+    this.frameBox?.invalidate(ids);
+    this.history.push({ label, undo: () => apply(bef, before), redo: () => apply(aft, after) });
+    this.afterTreeChange();
   }
 
   /** The settings that belong to one object type (props), each change one undo step. */
@@ -2186,6 +2745,13 @@ export class Editor {
     const pct = (v: number) => Math.round(v * 100) + '%';
 
     switch (o.type) {
+      case 'camera': {
+        const W = this.meta.width;
+        num('Size', 'w', W, Math.round(W * 0.1), W, 1, (v) => Math.round((v / W) * 100) + '% of the canvas');
+        num('Rotation', 'rot', 0, -180, 180, 1, (v) => v + '°');
+        box.append(h('p', { class: 'pm-note' }, 'Shows what each frame exports and plays. Drag it with the Move tool; change it on another frame to pan or zoom.'));
+        break;
+      }
       case 'shape': case 'cutout': case 'line': {
         if (o.type === 'line') { num('Thickness', 'thickness', 8, 1, 200); col('Colour', 'color', '#1d1d1f'); }
         num('Smoothness', 'smooth', 0.8, 0, 1, 0.05, pct);
@@ -2365,6 +2931,7 @@ export class Editor {
   private async exportDialog() {
     this.finishPoints();
     this.dropFloating();
+    if (this.anim) { await this.animExportDialog(); return; }
     const scaleSel = h('select', { class: 'param-select' },
       h('option', { value: '1' }, `Full size (${this.meta.width} × ${this.meta.height})`),
       h('option', { value: '0.5' }, `Half size (${Math.round(this.meta.width / 2)} × ${Math.round(this.meta.height / 2)})`),
@@ -2390,6 +2957,68 @@ export class Editor {
     toast('Exported');
   }
 
+  private async animExportDialog() {
+    if (this.playing) this.stopPlay();
+    this.syncCur();
+    const W = this.meta.width, H = this.meta.height;
+    const fmt = h('select', { class: 'param-select' },
+      h('option', { value: 'mp4' }, 'MP4 video'), h('option', { value: 'gif' }, 'GIF (loops)'),
+      h('option', { value: 'png' }, 'PNG frames (.zip)'), h('option', { value: 'frame' }, 'This frame as PNG'));
+    const scaleSel = h('select', { class: 'param-select' },
+      h('option', { value: '1' }, `Full size (${W} × ${H})`), h('option', { value: '0.5', selected: W * H > 2.5e6 }, `Half size (${Math.round(W / 2)} × ${Math.round(H / 2)})`),
+      h('option', { value: '0.25' }, `Quarter size (${Math.round(W / 4)} × ${Math.round(H / 4)})`));
+    const scene = sceneOf(this.root);
+    const range = h('select', { class: 'param-select' }, h('option', { value: 'all' }, `All frames (${this.frames.length})`),
+      h('option', { value: 'scene' }, `Only “${scene?.name ?? 'this scene'}”`));
+    const body = h('div', { class: 'export-form' },
+      h('label', {}, 'Format', fmt), h('label', {}, 'Size', scaleSel), h('label', {}, 'Frames', range),
+      h('p', { class: 'dialog-text' }, `${this.fps} frames per second. Each frame shows what its Camera sees (the whole canvas when there is no Camera). Reference objects, onion skin and the working area are left out.`));
+    const r = await dialog({ title: 'Export animation', body, buttons: [{ label: 'Cancel', value: '' }, { label: 'Export', value: 'ok', primary: true }] });
+    if (r !== 'ok') return;
+    const sc = +scaleSel.value;
+    const ow = Math.max(2, Math.round(W * sc)), oh = Math.max(2, Math.round(H * sc));
+    const list = range.value === 'scene' ? this.frames.map((f, i) => (sceneOf(f.root)?.id === scene?.id ? i : -1)).filter((i) => i >= 0) : this.frames.map((_, i) => i);
+    const draw = (k: number, ctx: OffscreenCanvasRenderingContext2D) => {
+      const f = this.frames[list[k]];
+      renderFrame(f.root, { ...this.envNoStroke(), layers: f.layers }, ctx.canvas.width, ctx.canvas.height, ctx);
+    };
+    const save = (blob: Blob, ext: string) => {
+      const a = h('a', { href: URL.createObjectURL(blob), download: `${this.meta.name}.${ext}` });
+      document.body.append(a); a.click(); a.remove();
+      setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+    };
+    if (fmt.value === 'frame') {
+      const c = renderFrame(this.root, this.envNoStroke(), ow, oh)!;
+      save(await c.convertToBlob({ type: 'image/png' }), 'png');
+      toast('Exported');
+      return;
+    }
+    let cancelled = false;
+    const bar = h('div', { class: 'progress-fill' });
+    const label = h('div', { class: 'dialog-text' }, 'Preparing…');
+    const prog = h('div', { class: 'export-progress' }, label, h('div', { class: 'progress' }, bar));
+    const pd = dialog({ title: 'Exporting…', body: prog, buttons: [{ label: 'Cancel', value: 'cancel' }] });
+    pd.then(() => { cancelled = true; });
+    const progress = (done: number, total: number) => {
+      bar.style.width = Math.round((done / total) * 100) + '%';
+      label.textContent = `Frame ${done} of ${total}`;
+      return !cancelled;
+    };
+    const closeProgress = () => (prog.closest('.dialog-back')?.querySelector('.dialog-buttons button') as HTMLElement | null)?.click();
+    try {
+      const { exportMp4, exportGif, exportPngZip } = await import('../engine/animExport');
+      let blob: Blob | null = null;
+      if (fmt.value === 'mp4') blob = await exportMp4(list.length, ow, oh, this.fps, draw, progress);
+      else if (fmt.value === 'gif') blob = await exportGif(list.length, ow, oh, this.fps, draw, progress);
+      else blob = await exportPngZip(list.length, ow, oh, this.meta.name.replace(/[^\w-]+/g, '_'), draw, progress);
+      if (!cancelled) closeProgress();
+      if (blob) { save(blob, fmt.value === 'png' ? 'zip' : fmt.value); toast('Exported'); }
+    } catch (err) {
+      if (!cancelled) closeProgress();
+      toast((err as Error).message);
+    }
+  }
+
   private async renameDoc() {
     const n = await prompt('Rename document', this.meta.name, 'Rename');
     if (!n) return;
@@ -2406,6 +3035,7 @@ export class Editor {
     if (!this.docDirty) return;
     clearTimeout(this.saveTimer);
     this.docDirty = false;
+    if (this.anim) { await this.saveAnim(); return; }
     const dirty = [...this.dirtyTiles];
     this.dirtyTiles.clear();
     this.saving = (async () => {
@@ -2433,7 +3063,59 @@ export class Editor {
   }
 
   /** Remove stored tiles that belong to objects no longer in the document. */
+  /** Animations: every frame's tree, and each tile stored once by id (frames share unchanged tiles). */
+  private async saveAnim() {
+    this.syncCur();
+    this.flushDirty();
+    const changed = this.dirtyCanvases;
+    this.dirtyCanvases = new Set();
+    this.saving = (async () => {
+      const live = new Set<string>();
+      const fresh: [string, TileCanvas][] = [];
+      const frames: FrameRec[] = this.frames.map((f) => {
+        const ids = new Set<string>();
+        walk(f.root, (o) => { if (o.type === 'drawing') ids.add(o.id); });
+        const tiles: Record<string, Record<string, string>> = {};
+        for (const [objId, layer] of f.layers) {
+          if (!ids.has(objId) || !layer.tiles.size) continue;
+          const m: Record<string, string> = {};
+          for (const [k, t] of layer.tiles) {
+            const tid = tileId(t, () => { const n = uid(); fresh.push([n, t]); return n; });
+            m[k] = tid;
+            live.add(tid);
+          }
+          tiles[objId] = m;
+        }
+        return { id: f.id, root: cloneObj(f.root), tiles };
+      });
+      const put: TileRecord[] = [];
+      const seen = new Set<string>();
+      const add = async (tid: string, t: TileCanvas) => {
+        if (seen.has(tid) || !live.has(tid)) return;
+        seen.add(tid);
+        put.push({ id: `${this.meta.id}/${tid}`, doc: this.meta.id, obj: '~', key: tid, blob: await t.convertToBlob() });
+      };
+      for (const [tid, t] of fresh) await add(tid, t);
+      for (const t of changed) await add(tileId(t, () => uid()), t);
+      const stored = await store.tileIds(this.meta.id);
+      const del = stored.filter((id) => !live.has(id.slice(id.indexOf('/') + 1)));
+      const thumb = this.frames.length ? renderFrame(this.frames[0].root, { ...this.envNoStroke(), layers: this.frames[0].layers },
+        Math.round(360 * Math.min(1, this.meta.width / this.meta.height)), Math.round(360 * Math.min(1, this.meta.height / this.meta.width)))! : null;
+      if (thumb) this.meta.thumb = await thumb.convertToBlob({ type: 'image/jpeg', quality: 0.8 });
+      this.meta.updated = Date.now();
+      const data: DocData = { id: this.meta.id, root: frames[0].root, workMargin: this.margin, frames, fps: this.fps, current: this.cur, onion: this.onion };
+      await store.saveDoc(this.meta, data, put, del);
+    })();
+    try { await this.saving; } catch (err) {
+      console.error(err);
+      toast('Saving failed: ' + (err as Error).message);
+      this.docDirty = true;
+      for (const t of changed) this.dirtyCanvases.add(t);
+    } finally { this.saving = null; }
+  }
+
   private async collectGarbage() {
+    if (this.anim) return;
     const live = new Set<string>();
     walk(this.root, (o) => live.add(o.id));
     const ids = await store.tileIds(this.meta.id);
@@ -2449,6 +3131,7 @@ export class Editor {
   }
 
   destroy() {
+    if (this.playing) clearTimeout(this.playing.timer);
     this.stopTips();
     window.removeEventListener('keydown', this.onKey);
     window.removeEventListener('keyup', this.onKeyUp);

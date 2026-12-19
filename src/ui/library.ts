@@ -1,6 +1,6 @@
 // Library: collections in a sidebar, documents as cards, Trash for deleted documents.
 
-import { Collection, DocMeta, DocType, uid, newCanvasTree } from '../model/types';
+import { Collection, DocMeta, DocType, uid, newCanvasTree, newAnimationTree } from '../model/types';
 import { store } from '../store/db';
 import { h, dialog, prompt, popover, menuList, toast } from './dom';
 import { icons } from './icons';
@@ -90,7 +90,7 @@ export class Library {
         h('div', { class: 'card-thumb', style: { aspectRatio: `${d.width} / ${d.height}` } }, url ? h('img', { src: url, alt: '' }) : null),
         h('div', { class: 'card-info' },
           h('div', { class: 'card-name' }, d.name),
-          h('div', { class: 'card-sub' }, `Canvas · ${d.width}×${d.height} · ${timeAgo(d.updated)}`)),
+          h('div', { class: 'card-sub' }, `${d.type === 'animation' ? 'Animation' : 'Canvas'} · ${d.width}×${d.height} · ${timeAgo(d.updated)}`)),
         more);
     }));
   }
@@ -161,7 +161,7 @@ export class Library {
   private async newDoc() {
     const types: { t: DocType; name: string; ic: string; ready: boolean }[] = [
       { t: 'canvas', name: 'Canvas', ic: icons.docCanvas, ready: true },
-      { t: 'animation', name: 'Animation', ic: icons.animation, ready: false },
+      { t: 'animation', name: 'Animation', ic: icons.animation, ready: true },
       { t: 'book', name: 'Book', ic: icons.book, ready: false },
       { t: 'movie', name: 'Movie', ic: icons.movie, ready: false },
     ];
@@ -180,13 +180,25 @@ export class Library {
         (e.currentTarget as HTMLElement).classList.add('active');
       },
     }, h('span', { class: 'pr-name' }, n), h('span', { class: 'pr-size' }, `${pw} × ${ph}`)));
+    let kind = 'canvas' as DocType;
+    const fps = h('select', { class: 'param-select' }, ...[6, 8, 12, 15, 24, 30].map((v) => h('option', { value: String(v), selected: v === 12 }, v + ' frames per second')));
+    const fpsRow = h('label', { class: 'nd-label', style: { display: 'none' } }, 'Speed', fps);
+    const typeEls = types.map((t) => {
+      const el = h('button', { class: 'nd-type' + (t.t === 'canvas' ? ' active' : '') + (t.ready ? '' : ' soon'), disabled: !t.ready, onclick: () => {
+        kind = t.t;
+        typeEls.forEach((x) => x.classList.remove('active'));
+        el.classList.add('active');
+        fpsRow.style.display = kind === 'animation' ? '' : 'none';
+      } }, h('span', { class: 'ic', html: t.ic }), h('span', {}, t.name), t.ready ? null : h('span', { class: 'soon-tag' }, 'Later'));
+      return el;
+    });
     const body = h('div', { class: 'newdoc' },
-      h('div', { class: 'nd-types' }, ...types.map((t) => h('div', { class: 'nd-type' + (t.t === 'canvas' ? ' active' : '') + (t.ready ? '' : ' soon') },
-        h('span', { class: 'ic', html: t.ic }), h('span', {}, t.name), t.ready ? null : h('span', { class: 'soon-tag' }, 'Later')))),
+      h('div', { class: 'nd-types' }, ...typeEls),
       h('label', { class: 'nd-label' }, 'Name', name),
       h('div', { class: 'nd-label' }, 'Size'),
       h('div', { class: 'nd-presets' }, ...presetBtns),
       h('div', { class: 'nd-custom' }, w, h('span', {}, '×'), hh, h('span', { class: 'nd-hint' }, 'px · up to 4096 on the long side')),
+      fpsRow,
     );
     const r = await dialog({ title: 'New document', body, buttons: [{ label: 'Cancel', value: '' }, { label: 'Create', value: 'ok', primary: true }] });
     if (r !== 'ok') return;
@@ -194,8 +206,11 @@ export class Library {
     W = Math.max(16, Math.min(4096, W)); H = Math.max(16, Math.min(4096, H));
     const id = uid();
     const now = Date.now();
-    const meta: DocMeta = { id, name: name.value.trim() || 'Untitled', type: 'canvas', width: W, height: H, collection: this.current === TRASH ? this.collections[0].id : this.current, trashed: false, created: now, updated: now };
-    await store.saveDoc(meta, { id, root: newCanvasTree(), workMargin: 0.7 }, [], []);
+    const meta: DocMeta = { id, name: name.value.trim() || 'Untitled', type: kind, width: W, height: H, collection: this.current === TRASH ? this.collections[0].id : this.current, trashed: false, created: now, updated: now };
+    if (kind === 'animation') {
+      const root = newAnimationTree();
+      await store.saveDoc(meta, { id, root, workMargin: 0.7, frames: [{ id: uid(), root }], fps: +fps.value, current: 0 }, [], []);
+    } else await store.saveDoc(meta, { id, root: newCanvasTree(), workMargin: 0.7 }, [], []);
     this.openDoc(id);
   }
 }

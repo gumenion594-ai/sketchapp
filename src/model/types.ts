@@ -1,7 +1,8 @@
 // Core data model for Sketchapp documents.
 
 export type ObjType = 'canvas' | 'drawing' | 'color' | 'group'
-  | 'shape' | 'cutout' | 'line' | 'gradient' | 'image' | 'pattern' | 'noise' | 'text' | 'effect' | 'hatching' | 'fractal';
+  | 'shape' | 'cutout' | 'line' | 'gradient' | 'image' | 'pattern' | 'noise' | 'text' | 'effect' | 'hatching' | 'fractal'
+  | 'scene' | 'default' | 'camera';
 
 export type Blend =
   | 'source-over' | 'multiply' | 'screen' | 'overlay' | 'darken' | 'lighten'
@@ -38,6 +39,14 @@ export interface Obj {
   collapsed?: boolean;
   /** Type-specific settings (points, colours, effect values...). */
   props?: Record<string, any>;
+  /** Animations: left out of every new frame (and everything inside it). */
+  noCopy?: boolean;
+  /** Animations: never shown in onion skin. */
+  noOnion?: boolean;
+  /** Animations: settings fixed on this frame (keyframes), e.g. 'x', 'opacity', 'props.c0'. */
+  kf?: string[];
+  /** Animations: easing from this keyframe to the next, per setting. */
+  ease?: Record<string, string>;
   children: Obj[];
 }
 
@@ -56,9 +65,33 @@ export interface DocMeta {
   thumb?: Blob;
 }
 
-export interface DocData {
+/** One animation frame: its own object tree and the pixel tiles of its Drawings. */
+export interface FrameRec {
   id: string;
   root: Obj;
+  /** objId -> tile key -> stored tile id. Frames that share a tile share its id. */
+  tiles?: Record<string, Record<string, string>>;
+}
+
+export interface OnionSettings {
+  on: boolean;
+  before: number;
+  after: number;
+  opacity: number;
+  colorBefore: string;
+  colorAfter: string;
+  selectedOnly: boolean;
+  outline: boolean;
+}
+
+export interface DocData {
+  id: string;
+  /** Canvas documents: the tree. Animations: the first frame's tree (frames hold the rest). */
+  root: Obj;
+  frames?: FrameRec[];
+  fps?: number;
+  current?: number;
+  onion?: OnionSettings;
   /** Working area around the canvas, as a fraction of the canvas size on each side. */
   workMargin: number;
 }
@@ -70,7 +103,7 @@ export interface Collection {
 }
 
 /** Things that can hold children and clip them. */
-export const CONTAINER_TYPES: ObjType[] = ['canvas', 'drawing', 'group', 'color', 'shape', 'cutout', 'line', 'gradient', 'image', 'pattern', 'noise', 'text', 'hatching', 'fractal'];
+export const CONTAINER_TYPES: ObjType[] = ['canvas', 'scene', 'default', 'drawing', 'group', 'color', 'shape', 'cutout', 'line', 'gradient', 'image', 'pattern', 'noise', 'text', 'hatching', 'fractal'];
 
 export function uid(): string {
   const a = new Uint8Array(9);
@@ -89,6 +122,17 @@ export function newCanvasTree(): Obj {
   const root = makeObj('canvas', 'Canvas');
   root.children.push(makeObj('color', 'Background color', { color: '#ffffff', isBackground: true }));
   root.children.push(makeObj('drawing', 'Drawing 1'));
+  return root;
+}
+
+/** A new Animation's first frame: a Default called Background (white) above Scene 1. */
+export function newAnimationTree(): Obj {
+  const root = makeObj('canvas', 'Canvas');
+  const bg = makeObj('default', 'Background');
+  bg.children.push(makeObj('color', 'Background color', { color: '#ffffff', isBackground: true }));
+  const scene = makeObj('scene', 'Scene 1');
+  scene.children.push(makeObj('drawing', 'Drawing 1'));
+  root.children.push(bg, scene);
   return root;
 }
 
