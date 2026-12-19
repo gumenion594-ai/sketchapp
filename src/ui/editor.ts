@@ -4,7 +4,7 @@ import {
   Obj, ObjType, DocMeta, DocData, BLEND_NAMES, Blend, makeObj, findObj, findParent, cloneObj, walk, canHaveChildren,
   FrameRec, OnionSettings, uid,
 } from '../model/types';
-import { copyForNewFrame, changedPaths, interpolateAround, byId, sceneOf, EASINGS } from '../model/anim';
+import { copyForNewFrame, changedPaths, interpolateAround, byId, sceneOf, EASINGS, instanceChanges, applyInstChanges, InstChange } from '../model/anim';
 import { FrameBox } from './frames';
 import { SoundEditor } from './soundEditor';
 import { AudioBank, audioContext, soundClips, scheduleClips, renderMix, wavBlob, defaultSoundProps, Clip, SoundProps } from '../engine/audio';
@@ -2936,10 +2936,94 @@ export class Editor {
         } }, 'Remove keyframe here'));
       box.append(sec);
     }
+    if (this.frames.filter((f) => findObj(f.root, o.id)).length > 1) {
+      box.append(h('button', { class: 'btn small full', title: 'Carry changes made on this frame to the other frames this object is in', onclick: () => this.updateAllInstances(o.id) }, 'Update all instances…'));
+    }
     box.append(
       toggle('Don’t copy to next frame', !!o.noCopy, (v) => this.change('Don’t copy to next frame', () => { o.noCopy = v; })),
       toggle('Leave out of onion skin', !!o.noOnion, (v) => this.change('Onion skin', () => { o.noOnion = v; })),
     );
+  }
+
+  /** Does a Drawing's drawn content differ between this frame and frame k? */
+  private drawnDiffers(id: string, k: number) {
+    const a = this.layers.get(id), b = this.frames[k].layers.get(id);
+    if (!a || !b) return !!(a?.tiles.size || b?.tiles.size);
+    if (a.tiles.size !== b.tiles.size) return true;
+    for (const [key, t] of a.tiles) if (b.tiles.get(key) !== t) return true;
+    return false;
+  }
+
+  /**
+   * Update all instances: the changes made to an object on this frame (compared with the frame
+   * before, or after), each with a checkbox, carried to the other frames it is in. One undo step.
+   */
+  async updateAllInstances(id: string) {
+    if (this.playing) this.stopPlay();
+    this.syncCur();
+    const has = (k: number) => !!findObj(this.frames[k].root, id);
+    let prev = -1, next = -1;
+    for (let k = this.cur - 1; k >= 0; k--) if (has(k)) { prev = k; break; }
+    for (let k = this.cur + 1; k < this.frames.length; k++) if (has(k)) { next = k; break; }
+    if (prev < 0 && next < 0) { toast('This object is only on this frame'); return; }
+    const o = findObj(this.root, id)!;
+    const cmp = h('select', { class: 'param-select' },
+      ...(prev >= 0 ? [h('option', { value: String(prev) }, `Frame ${prev + 1} (before)`)] : []),
+      ...(next >= 0 ? [h('option', { value: String(next) }, `Frame ${next + 1} (after)`)] : [])) as HTMLSelectElement;
+    const sc = sceneOf(this.root);
+    const range = h('select', { class: 'param-select' },
+      h('option', { value: 'all' }, 'Every frame'), h('option', { value: 'scene' }, `Only “${sc?.name ?? 'this scene'}”`),
+      h('option', { value: 'after' }, 'From this frame onward')) as HTMLSelectElement;
+    const mode = h('select', { class: 'param-select' },
+      h('option', { value: 'set' }, 'Set the same value'), h('option', { value: 'shift' }, 'Shift by the same amount')) as HTMLSelectElement;
+    const modeLine = h('label', {}, 'Moves and resizes', mode);
+    const list = h('div', { class: 'ui-list' });
+    let changes: InstChange[] = [];
+    const build = () => {
+      const k = +cmp.value;
+      changes = instanceChanges(o, findObj(this.frames[k].root, id)!, (d) => this.drawnDiffers(d, k));
+      list.replaceChildren(...(changes.length ? changes.map((c) => toggle(c.label + (c.what === 'drawn' ? ' (makes frames look the same)' : ''), c.on, (v) => { c.on = v; })) : [h('p', { class: 'pm-note' }, 'Nothing changed compared with that frame.')]));
+      modeLine.style.display = changes.some((c) => c.shiftable) ? '' : 'none';
+    };
+    cmp.addEventListener('change', build);
+    build();
+    const body = h('div', { class: 'export-form' },
+      h('p', { class: 'dialog-text' }, `Changes to “${o.name}” on this frame. Ticked ones are carried to the other frames it is in.`),
+      h('label', {}, 'Compared with', cmp), list, modeLine, h('label', {}, 'Frames', range));
+    const r = await dialog({ title: 'Update all instances', body, buttons: [{ label: 'Cancel', value: '' }, { label: 'Update', value: 'ok', primary: true }] });
+    if (r !== 'ok') return;
+    const chosen = changes.filter((c) => c.on);
+    if (!chosen.length) return;
+    const ref = this.frames[+cmp.value].root;
+    const targets = this.frames.map((_, k) => k).filter((k) => k !== this.cur && has(k) &&
+      (range.value === 'all' || (range.value === 'scene' && sceneOf(this.frames[k].root)?.id === sc?.id) || (range.value === 'after' && k > this.cur)));
+    if (!targets.length) { toast('No other frames in that range have this object'); return; }
+    const ids = targets.map((k) => this.frames[k].id);
+    const bef = targets.map((k) => ({ root: cloneObj(this.frames[k].root), layers: new Map(this.frames[k].layers) }));
+    for (const k of targets) {
+      const f = this.frames[k];
+      const copy = applyInstChanges(f.root, this.root, ref, chosen, mode.value === 'shift');
+      for (const d of copy) { const l = this.layers.get(d); f.layers.set(d, l ? l.share() : new TileLayer()); }
+    }
+    const aft = targets.map((k) => ({ root: cloneObj(this.frames[k].root), layers: new Map(this.frames[k].layers) }));
+    const apply = (st: { root: Obj; layers: Map<string, TileLayer> }[]) => {
+      ids.forEach((fid, j) => {
+        const f = this.frames.find((x) => x.id === fid);
+        if (!f) return;
+        f.root = cloneObj(st[j].root);
+        f.layers.clear();
+        for (const [lk, lv] of st[j].layers) f.layers.set(lk, lv);
+        if (f === this.frames[this.cur]) { this.root = f.root; if (!findObj(this.root, this.selectedId)) this.selectedId = this.root.id; }
+      });
+      this.frameBox?.invalidate(ids);
+      this.afterTreeChange();
+      this.markDirty();
+    };
+    this.rawPush({ label: 'Update all instances', undo: () => apply(bef), redo: () => apply(aft) });
+    this.frameBox?.invalidate(ids);
+    this.afterTreeChange();
+    this.markDirty();
+    toast(`Updated ${targets.length} other frame${targets.length === 1 ? '' : 's'}`);
   }
 
   /** After easing or a removed keyframe: recalculates the frames around this one, as one undo step. */

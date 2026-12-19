@@ -396,3 +396,5 @@ button.nd-type { color: inherit; }
 .se-acts .btn.small { margin-top: 0; }
 .se-lanes { position: relative; }
 .se-after { position: absolute; top: 0; bottom: 0; right: 0; background: repeating-linear-gradient(135deg, rgba(0,0,0,.35) 0 6px, rgba(0,0,0,.15) 6px 12px); border-left: 2px solid var(--line2); z-index: 1; pointer-events: none; }
+.ui-list { max-height: 260px; overflow-y: auto; margin: 4px 0 12px; padding: 4px 10px; background: var(--card); border-radius: 10px; }
+.ui-list .pm-note { margin: 6px 0; }

@@ -149,3 +149,98 @@ export function byId(root: Obj): Map<string, Obj> {
   walk(root, (o) => m.set(o.id, o));
   return m;
 }
+
+// ---------- Update all instances ----------
+
+/** One change made to an object (or something inside it) on this frame, compared with another frame. */
+export interface InstChange {
+  key: string;
+  objId: string;
+  what: 'value' | 'added' | 'removed' | 'drawn';
+  path?: string;
+  parentId?: string;
+  index?: number;
+  /** A move, size or rotation: can be set to the same value or shifted by the same amount. */
+  shiftable?: boolean;
+  label: string;
+  on: boolean;
+}
+
+const OBJ_FIELDS = ['name', 'visible', 'opacity', 'blend', 'reference', 'ignoreParentHide', 'locked', 'color', 'noOnion', 'noCopy', 'x', 'y'];
+const SHIFTABLE = new Set(['x', 'y', 'props.w', 'props.h', 'props.rot', 'props.rotation', 'props.scale', 'props.size', 'props.angle', 'props.zoom']);
+const NAMES: Record<string, string> = {
+  name: 'Name', visible: 'Visible', opacity: 'Opacity', blend: 'Blend mode', reference: 'Reference', ignoreParentHide: 'Cannot be hidden by parent',
+  locked: 'Lock', color: 'Colour', noOnion: 'Leave out of onion skin', noCopy: 'Don’t copy to next frame', x: 'Position X', y: 'Position Y',
+  'props.w': 'Size', 'props.rot': 'Rotation', 'props.points': 'Outline', 'props.thickness': 'Line thickness', 'props.c0': 'Colour 1', 'props.c1': 'Colour 2',
+};
+
+export function pathLabel(path: string) {
+  if (NAMES[path]) return NAMES[path];
+  const k = path.replace('props.', '').replace(/([a-z])([A-Z0-9])/g, '$1 $2').toLowerCase();
+  return k.charAt(0).toUpperCase() + k.slice(1);
+}
+
+export function getValue(o: Obj, path: string) { return getPath(o, path); }
+
+/**
+ * What differs between object `o` (this frame) and the same object `ref` on another frame, including
+ * everything inside it. Drawn content (`drawnDiffers`) starts unchecked.
+ */
+export function instanceChanges(o: Obj, ref: Obj, drawnDiffers: (id: string) => boolean): InstChange[] {
+  const out: InstChange[] = [];
+  const visit = (a: Obj, b: Obj, top: boolean) => {
+    const pre = top ? '' : a.name + ': ';
+    const keys = new Set([...Object.keys(a.props ?? {}), ...Object.keys(b.props ?? {})]);
+    for (const p of [...OBJ_FIELDS, ...[...keys].map((k) => 'props.' + k)]) {
+      if (JSON.stringify(getPath(a, p) ?? null) === JSON.stringify(getPath(b, p) ?? null)) continue;
+      const sh = SHIFTABLE.has(p) && typeof getPath(a, p) === 'number' && typeof getPath(b, p) === 'number';
+      out.push({ key: a.id + '|' + p, objId: a.id, what: 'value', path: p, shiftable: sh, label: pre + pathLabel(p), on: true });
+    }
+    if (a.type === 'drawing' && drawnDiffers(a.id)) out.push({ key: a.id + '|drawn', objId: a.id, what: 'drawn', label: pre + 'Drawn content', on: false });
+    a.children.forEach((c, i) => {
+      const bc = b.children.find((x) => x.id === c.id);
+      if (bc) visit(c, bc, false);
+      else out.push({ key: c.id + '|added', objId: c.id, what: 'added', parentId: a.id, index: i, label: `Added “${c.name}”` + (top ? '' : ` in ${a.name}`), on: true });
+    });
+    for (const bc of b.children) if (!a.children.some((x) => x.id === bc.id)) {
+      out.push({ key: bc.id + '|removed', objId: bc.id, what: 'removed', parentId: a.id, label: `Removed “${bc.name}”` + (top ? '' : ` from ${a.name}`), on: true });
+    }
+  };
+  visit(o, ref, true);
+  return out;
+}
+
+/**
+ * Applies the chosen changes to one frame's tree. `cur` is this frame's tree, `ref` the tree it was
+ * compared with; shift adds the same difference instead of setting the same value.
+ * Returns the ids of objects whose drawn content (or new drawings) should be copied.
+ */
+export function applyInstChanges(target: Obj, cur: Obj, ref: Obj, changes: InstChange[], shift: boolean): string[] {
+  const copyLayers: string[] = [];
+  for (const c of changes) {
+    if (c.what === 'value') {
+      const t = findObj(target, c.objId), s = findObj(cur, c.objId);
+      if (!t || !s) continue;
+      const v = getPath(s, c.path!);
+      if (shift && c.shiftable) {
+        const r = findObj(ref, c.objId);
+        const tv = getPath(t, c.path!), rv = r ? getPath(r, c.path!) : undefined;
+        if (typeof tv === 'number' && typeof rv === 'number' && typeof v === 'number') { setPath(t, c.path!, tv + (v - rv)); continue; }
+      }
+      setPath(t, c.path!, structuredClone(v));
+    } else if (c.what === 'added') {
+      if (findObj(target, c.objId)) continue;
+      const par = findObj(target, c.parentId!), s = findObj(cur, c.objId);
+      if (!par || !s) continue;
+      const copy = cloneObj(s);
+      walk(copy, (x) => { delete x.kf; delete x.ease; if (x.type === 'drawing') copyLayers.push(x.id); });
+      par.children.splice(Math.min(c.index ?? par.children.length, par.children.length), 0, copy);
+    } else if (c.what === 'removed') {
+      const par = findObj(target, c.parentId!);
+      if (par) par.children = par.children.filter((x) => x.id !== c.objId);
+    } else if (c.what === 'drawn') {
+      if (findObj(target, c.objId)) copyLayers.push(c.objId);
+    }
+  }
+  return copyLayers;
+}
