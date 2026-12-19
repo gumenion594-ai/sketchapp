@@ -20,6 +20,8 @@ export interface RenderEnv {
   /** Clip everything to the canvas (true) or the whole working area (false). */
   clipToCanvas: boolean;
   stroke?: { objId: string; stroke: Stroke } | null;
+  /** Lasso: pixels lifted out of a Drawing, shown at an offset until dropped. */
+  floating?: { objId: string; canvas: OffscreenCanvas; x: number; y: number } | null;
 }
 
 export function workRect(env: Pick<RenderEnv, 'docW' | 'docH' | 'margin' | 'marginY'>) {
@@ -62,6 +64,7 @@ function visibleDocRect(inv: DOMMatrix, w: number, h: number) {
 }
 
 class Pass {
+  private rootLevel = new Set<string>();
   constructor(
     private out: AnyCtx, private m: DOMMatrix, private w: number, private h: number,
     private env: RenderEnv, private vis: { x0: number; y0: number; x1: number; y1: number },
@@ -78,6 +81,7 @@ class Pass {
     ctx.rect(rect.x, rect.y, rect.w, rect.h);
     ctx.clip();
     const hidden = !root.visible;
+    this.rootLevel = new Set(root.children.map((c) => c.id));
     for (const c of root.children) this.node(c, ctx, 0, hidden);
     ctx.restore();
   }
@@ -150,8 +154,10 @@ class Pass {
     if (o.type === 'color') {
       ctx.setTransform(this.m);
       ctx.fillStyle = o.color || '#000';
-      const r = workRect(this.env);
-      ctx.fillRect(r.x - 4, r.y - 4, r.w + 8, r.h + 8);
+      // A Color right under the Canvas (like Background color) fills the canvas itself;
+      // inside other objects it fills them (clipped by them).
+      if (this.rootLevel.has(o.id)) ctx.fillRect(0, 0, this.env.docW, this.env.docH);
+      else { const r = workRect(this.env); ctx.fillRect(r.x - 4, r.y - 4, r.w + 8, r.h + 8); }
     } else if (o.type === 'drawing') {
       const layer = this.env.layers.get(o.id);
       const mm = this.m.translate(o.x, o.y);
@@ -169,6 +175,8 @@ class Pass {
         ctx.drawImage(tmp.canvas, 0, 0);
       } else {
         if (layer) this.tiles(ctx, layer, o, mm);
+        const fl = this.env.floating;
+        if (fl && fl.objId === o.id) ctx.drawImage(fl.canvas, fl.x, fl.y);
         if (st && !st.erase) {
           ctx.globalAlpha = alpha * st.alpha;
           ctx.globalCompositeOperation = blend === 'source-over' ? st.composite : blend;
@@ -203,7 +211,7 @@ function anyShown(o: Obj, ancestorHidden: boolean): boolean {
 }
 
 /** Renders the document's exported area (the canvas inside the red outline). */
-export function renderExport(root: Obj, env: Omit<RenderEnv, 'exporting' | 'clipToCanvas' | 'stroke'>, scale = 1): OffscreenCanvas {
+export function renderExport(root: Obj, env: Omit<RenderEnv, 'exporting' | 'clipToCanvas' | 'stroke' | 'floating'>, scale = 1): OffscreenCanvas {
   const w = Math.max(1, Math.round(env.docW * scale)), h = Math.max(1, Math.round(env.docH * scale));
   const c = new OffscreenCanvas(w, h);
   const ctx = c.getContext('2d')!;

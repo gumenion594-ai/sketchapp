@@ -25,6 +25,8 @@ export interface Obj {
   reference: boolean;
   /** Stays visible when its parent is hidden (the parent still clips it). */
   ignoreParentHide: boolean;
+  /** Locked: cannot be drawn on, erased, filled, moved or deleted. */
+  locked?: boolean;
   /** Position offset in document pixels (Move tool). */
   x: number;
   y: number;

@@ -195,7 +195,7 @@ export class Library {
     const id = uid();
     const now = Date.now();
     const meta: DocMeta = { id, name: name.value.trim() || 'Untitled', type: 'canvas', width: W, height: H, collection: this.current === TRASH ? this.collections[0].id : this.current, trashed: false, created: now, updated: now };
-    await store.saveDoc(meta, { id, root: newCanvasTree(), workMargin: 0.5 }, [], []);
+    await store.saveDoc(meta, { id, root: newCanvasTree(), workMargin: 0.7 }, [], []);
     this.openDoc(id);
   }
 }

@@ -61,7 +61,7 @@ function grainPattern(ctx: Ctx2D, color: string): CanvasPattern {
   return p;
 }
 
-interface Pt { x: number; y: number; p: number }
+export interface Pt { x: number; y: number; p: number }
 
 export class Stroke {
   /** Pens paint into this buffer; it is merged into the target when the stroke ends. */
@@ -72,6 +72,10 @@ export class Stroke {
   private residual = 0;
   private touched = new Set<string>();
   private lastInput: Pt | null = null;
+  /** Raw input points, used to straighten the stroke afterwards. */
+  raw: Pt[] = [];
+  /** Symmetry: extra copies of every dab, as transforms in the target's coordinates. */
+  mirrors: DOMMatrix[] = [];
 
   constructor(
     readonly kind: PenKind | 'eraser',
@@ -103,6 +107,7 @@ export class Stroke {
   add(x: number, y: number, p: number) {
     const input = { x, y, p: Math.max(0.01, Math.min(1, p)) };
     this.lastInput = input;
+    this.raw.push(input);
     const k = this.settings.smoothing;
     if (!this.smoothed || k <= 0) this.smoothed = input;
     else {
@@ -126,6 +131,60 @@ export class Stroke {
         this.moveTo({ x: s.x + (e.x - s.x) * t, y: s.y + (e.y - s.y) * t, p: s.p + (e.p - s.p) * t * 0.5 });
       }
     }
+  }
+
+  /** Clears what this (pen) stroke has painted so far. */
+  reset() {
+    this.buffer.clear();
+    this.last = null; this.smoothed = null; this.residual = 0; this.lastInput = null;
+  }
+
+  /** Repaints the stroke along exact points (shapes, draw by points, straightened lines). */
+  replay(pts: Pt[]) {
+    this.reset();
+    for (const p of pts) this.moveTo(p);
+  }
+
+  /**
+   * Replaces the stroke with the straight line that best fits it.
+   * Returns false (and leaves the stroke) when it is clearly curved and leaveCurves is set.
+   */
+  straighten(opts: { snapAngle: boolean; leaveCurves: boolean; curveLimit: number; taper: boolean; snapTo?: (a: Pt, b: Pt) => [Pt, Pt] | null }): boolean {
+    const pts = this.raw;
+    if (pts.length < 2) return true;
+    // total least squares line through all points
+    let mx = 0, my = 0;
+    for (const p of pts) { mx += p.x; my += p.y; }
+    mx /= pts.length; my /= pts.length;
+    let sxx = 0, syy = 0, sxy = 0;
+    for (const p of pts) { const dx = p.x - mx, dy = p.y - my; sxx += dx * dx; syy += dy * dy; sxy += dx * dy; }
+    let ang = 0.5 * Math.atan2(2 * sxy, sxx - syy);
+    const len = Math.hypot(pts[pts.length - 1].x - pts[0].x, pts[pts.length - 1].y - pts[0].y);
+    if (opts.leaveCurves && len > 0) {
+      // largest distance from the fitted line, compared to the stroke's length
+      const nx = -Math.sin(ang), ny = Math.cos(ang);
+      let dev = 0;
+      for (const p of pts) dev = Math.max(dev, Math.abs((p.x - mx) * nx + (p.y - my) * ny));
+      if (dev / len > opts.curveLimit) return false;
+    }
+    if (opts.snapAngle) { const st = Math.PI / 12; ang = Math.round(ang / st) * st; }
+    const ux = Math.cos(ang), uy = Math.sin(ang);
+    const proj = (p: Pt) => (p.x - mx) * ux + (p.y - my) * uy;
+    const t0 = proj(pts[0]), t1 = proj(pts[pts.length - 1]);
+    let a: Pt = { x: mx + ux * t0, y: my + uy * t0, p: 0 };
+    let b: Pt = { x: mx + ux * t1, y: my + uy * t1, p: 0 };
+    const snapped = opts.snapTo?.(a, b);
+    if (snapped) [a, b] = snapped;
+    const avg = pts.reduce((s, p) => s + p.p, 0) / pts.length;
+    const n = Math.max(2, Math.ceil(Math.hypot(b.x - a.x, b.y - a.y) / 2));
+    const line: Pt[] = [];
+    for (let i = 0; i <= n; i++) {
+      const t = i / n;
+      const taper = opts.taper ? Math.min(1, Math.min(t, 1 - t) * 8) : 1;
+      line.push({ x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t, p: Math.max(0.05, avg * (0.3 + 0.7 * taper)) });
+    }
+    this.replay(line);
+    return true;
   }
 
   private moveTo(pt: Pt) {
@@ -158,6 +217,14 @@ export class Stroke {
   }
 
   private dab(x: number, y: number, p: number) {
+    this.dabOne(x, y, p);
+    for (const m of this.mirrors) {
+      const q = new DOMPoint(x, y).matrixTransform(m);
+      this.dabOne(q.x, q.y, p);
+    }
+  }
+
+  private dabOne(x: number, y: number, p: number) {
     const r = this.radius(p);
     const pad = r + 2;
     if (this.erase) {
