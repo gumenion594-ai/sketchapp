@@ -4,6 +4,8 @@ import {
   Obj, ObjType, DocMeta, DocData, BLEND_NAMES, Blend, makeObj, findObj, findParent, cloneObj, walk, canHaveChildren,
   FrameRec, OnionSettings, uid,
 } from '../model/types';
+import { parseCurve, curveKind } from '../model/anim';
+import { editCurve } from './curveEditor';
 import { copyForNewFrame, changedPaths, interpolateAround, byId, sceneOf, EASINGS, instanceChanges, applyInstChanges, InstChange } from '../model/anim';
 import { FrameBox } from './frames';
 import { SoundEditor } from './soundEditor';
@@ -2920,14 +2922,29 @@ export class Editor {
         h('div', { class: 'kf-head' }, h('span', { class: 'kf-dia' }), 'Keyframe on this frame'),
         h('div', { class: 'kf-list' }, o.kf.map(label).join(', ')));
       const cur = o.ease?.[o.kf[0]] ?? 'linear';
-      const sel = h('select', { class: 'param-select' }, ...EASINGS.map(([k, n]) => h('option', { value: k, selected: k === cur }, n)));
-      sel.addEventListener('change', () => {
+      const custom = parseCurve(cur);
+      const sel = h('select', { class: 'param-select' }, ...EASINGS.map(([k, n]) => h('option', { value: k, selected: k === cur }, n)),
+        h('option', { value: 'custom', selected: !!custom }, 'Custom curve…')) as HTMLSelectElement;
+      const setEase = (kind: string) => {
         const before = cloneObj(this.root);
         o.ease = { ...(o.ease ?? {}) };
-        for (const p of o.kf!) o.ease[p] = sel.value;
+        for (const p of o.kf!) o.ease[p] = kind;
         this.reinterpolate(o, before, 'Easing');
-      });
-      sec.append(h('div', { class: 'param-line' }, h('span', {}, 'Easing to the next keyframe'), sel),
+      };
+      const NAMED: Record<string, number[]> = { linear: [0.33, 0.33, 0.67, 0.67], in: [0.32, 0, 0.67, 0], out: [0.33, 1, 0.68, 1], inout: [0.65, 0, 0.35, 1] };
+      const openCurve = async () => {
+        const c = await editCurve(custom ?? NAMED[cur] ?? [0.42, 0, 0.58, 1]);
+        if (c) setEase(curveKind(c)); else this.renderParams();
+      };
+      sel.addEventListener('change', () => { if (sel.value === 'custom') void openCurve(); else setEase(sel.value); });
+      let curveLine: HTMLElement | null = null;
+      if (custom) {
+        const pv = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+        pv.setAttribute('viewBox', '-4 -14 48 48'); pv.setAttribute('class', 'kf-curve');
+        pv.innerHTML = `<rect x="0" y="0" width="40" height="20" fill="none" stroke="#3A3D44"/><path d="M0,20 C${custom[0] * 40},${20 - custom[1] * 20} ${custom[2] * 40},${20 - custom[3] * 20} 40,0" fill="none" stroke="#FFC24C" stroke-width="2"/>`;
+        curveLine = h('div', { class: 'param-line' }, pv, h('button', { class: 'btn small', onclick: () => void openCurve() }, 'Edit curve'));
+      }
+      sec.append(h('div', { class: 'param-line' }, h('span', {}, 'Easing to the next keyframe'), sel), ...(curveLine ? [curveLine] : []),
         h('button', { class: 'btn small full', onclick: () => {
           const before = cloneObj(this.root);
           const paths = o.kf!;

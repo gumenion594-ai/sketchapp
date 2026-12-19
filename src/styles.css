@@ -398,3 +398,19 @@ button.nd-type { color: inherit; }
 .se-after { position: absolute; top: 0; bottom: 0; right: 0; background: repeating-linear-gradient(135deg, rgba(0,0,0,.35) 0 6px, rgba(0,0,0,.15) 6px 12px); border-left: 2px solid var(--line2); z-index: 1; pointer-events: none; }
 .ui-list { max-height: 260px; overflow-y: auto; margin: 4px 0 12px; padding: 4px 10px; background: var(--card); border-radius: 10px; }
 .ui-list .pm-note { margin: 6px 0; }
+
+/* custom easing curve */
+.curve-editor { display: flex; flex-direction: column; align-items: stretch; gap: 8px; max-width: 360px; }
+.curve-svg { width: 100%; max-width: 230px; max-height: 38vh; align-self: center; touch-action: none; }
+.cv-box { fill: var(--card); stroke: var(--line2); }
+.cv-grid { stroke: var(--line); }
+.cv-arm { stroke: var(--muted); stroke-width: 1.5; }
+.cv-path { fill: none; stroke: #FFC24C; stroke-width: 3; }
+.cv-handle { fill: var(--accent); stroke: #fff; stroke-width: 2; cursor: grab; }
+.cv-handle.two { fill: #4CC38A; }
+.cv-dot { fill: #fff; pointer-events: none; }
+.cv-track { position: relative; height: 22px; background: var(--card); border-radius: 11px; }
+.cv-ball { position: absolute; top: 3px; width: 16px; height: 16px; border-radius: 50%; background: #FFC24C; }
+.cv-presets { display: flex; flex-wrap: wrap; gap: 6px; }
+.cv-presets .btn.small { margin-top: 0; }
+.kf-curve { width: 54px; height: 40px; flex: none; }

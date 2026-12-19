@@ -7,7 +7,39 @@ export const EASINGS: [string, string][] = [
   ['linear', 'Steady (linear)'], ['in', 'Ease in'], ['out', 'Ease out'], ['inout', 'Ease in and out'], ['hold', 'Hold'],
 ];
 
+/** A custom curve is stored as 'cubic:x1,y1,x2,y2' (the two handles of a curve from 0,0 to 1,1). */
+export function parseCurve(kind: string | undefined): [number, number, number, number] | null {
+  if (!kind?.startsWith('cubic:')) return null;
+  const v = kind.slice(6).split(',').map(Number);
+  return v.length === 4 && v.every(Number.isFinite) ? [v[0], v[1], v[2], v[3]] : null;
+}
+
+export function curveKind(c: number[]) {
+  return 'cubic:' + c.map((v) => Math.round(v * 1000) / 1000).join(',');
+}
+
+/** Where the curve is at time t: finds the curve's x = t, returns its y (can go past 0..1 to overshoot). */
+export function cubicAt(c: number[], t: number): number {
+  const [x1, y1, x2, y2] = c;
+  const bz = (a: number, b: number, u: number) => 3 * a * u * (1 - u) * (1 - u) + 3 * b * u * u * (1 - u) + u * u * u;
+  let lo = 0, hi = 1, u = t;
+  for (let i = 0; i < 40; i++) {
+    u = (lo + hi) / 2;
+    if (bz(x1, x2, u) < t) lo = u; else hi = u;
+  }
+  return bz(y1, y2, u);
+}
+
+/** Presets for the curve editor. */
+export const CURVE_PRESETS: [string, number[]][] = [
+  ['Steady', [0.33, 0.33, 0.67, 0.67]], ['Gentle', [0.42, 0, 0.58, 1]], ['Fast start', [0.1, 0.7, 0.3, 1]],
+  ['Slow start', [0.7, 0, 0.9, 0.3]], ['Overshoot', [0.3, 0, 0.3, 1.5]], ['Anticipate', [0.6, -0.5, 0.7, 1]],
+  ['Back and through', [0.6, -0.4, 0.4, 1.4]], ['Snap', [0.9, 0, 0.1, 1]],
+];
+
 export function ease(kind: string | undefined, t: number): number {
+  const c = parseCurve(kind);
+  if (c) return t <= 0 ? 0 : t >= 1 ? 1 : cubicAt(c, t);
   switch (kind) {
     case 'in': return t * t * t;
     case 'out': return 1 - Math.pow(1 - t, 3);
