@@ -90,7 +90,7 @@ export class Library {
         h('div', { class: 'card-thumb', style: { aspectRatio: `${d.width} / ${d.height}` } }, url ? h('img', { src: url, alt: '' }) : null),
         h('div', { class: 'card-info' },
           h('div', { class: 'card-name' }, d.name),
-          h('div', { class: 'card-sub' }, `${d.type === 'animation' ? 'Animation' : 'Canvas'} · ${d.width}×${d.height} · ${timeAgo(d.updated)}`)),
+          h('div', { class: 'card-sub' }, `${TYPE_NAMES[d.type] ?? 'Canvas'} · ${d.width}×${d.height} · ${timeAgo(d.updated)}`)),
         more);
     }));
   }
@@ -129,12 +129,30 @@ export class Library {
     ], () => close()));
   }
 
+  /** An Animation used by Movies: ask first, naming the Movies. */
+  private async okToRemove(d: DocMeta, forever: boolean) {
+    if (d.type !== 'animation') return true;
+    const movies: string[] = [];
+    for (const m of this.docs.filter((x) => x.type === 'movie' && x.id !== d.id)) {
+      const data = await store.getDoc(m.id);
+      if (data?.movie?.clips.some((c) => c.doc === d.id)) movies.push(m.name);
+    }
+    if (!movies.length) return true;
+    const r = await dialog({
+      title: `“${d.name}” is used in ${movies.length === 1 ? 'a Movie' : movies.length + ' Movies'}`,
+      body: `${movies.map((n) => `“${n}”`).join(', ')} ${movies.length === 1 ? 'plays' : 'play'} it. ${forever ? 'Deleted forever, it shows there as “Missing animation”.' : 'In the Trash it still plays there, until it is deleted forever.'}`,
+      buttons: [{ label: 'Cancel', value: '' }, { label: forever ? 'Delete anyway' : 'Move to Trash anyway', value: 'ok', danger: true }],
+    });
+    return r === 'ok';
+  }
+
   private docMenu(d: DocMeta, anchor: HTMLElement, trash: boolean) {
     let close = () => {};
     const items = trash ? [
       { label: 'Restore', icon: icons.restore, onclick: async () => { d.trashed = false; if (!this.collections.some((c) => c.id === d.collection)) d.collection = this.collections[0].id; await store.putMeta(d); await this.reload(); toast('Restored'); } },
       {
         label: 'Delete forever', icon: icons.trash, danger: true, onclick: async () => {
+          if (!(await this.okToRemove(d, true))) return;
           const r = await dialog({ title: `Delete “${d.name}” forever?`, body: 'This can’t be undone.', buttons: [{ label: 'Cancel', value: '' }, { label: 'Delete forever', value: 'ok', danger: true }] });
           if (r === 'ok') { await store.deleteDocForever(d.id); await this.reload(); }
         },
@@ -146,7 +164,7 @@ export class Library {
         label: 'Move to ' + c.name, icon: icons.collection,
         onclick: async () => { d.collection = c.id; await store.putMeta(d); await this.reload(); toast('Moved to ' + c.name); },
       })),
-      { label: 'Move to Trash', icon: icons.trash, danger: true, onclick: async () => { d.trashed = true; await store.putMeta(d); await this.reload(); toast('Moved to Trash'); } },
+      { label: 'Move to Trash', icon: icons.trash, danger: true, onclick: async () => { if (!(await this.okToRemove(d, false))) return; d.trashed = true; await store.putMeta(d); await this.reload(); toast('Moved to Trash'); } },
     ];
     close = popover(anchor, menuList(items, () => close()));
   }
@@ -162,8 +180,8 @@ export class Library {
     const types: { t: DocType; name: string; ic: string; ready: boolean }[] = [
       { t: 'canvas', name: 'Canvas', ic: icons.docCanvas, ready: true },
       { t: 'animation', name: 'Animation', ic: icons.animation, ready: true },
-      { t: 'book', name: 'Book', ic: icons.book, ready: false },
-      { t: 'movie', name: 'Movie', ic: icons.movie, ready: false },
+      { t: 'book', name: 'Book', ic: icons.book, ready: true },
+      { t: 'movie', name: 'Movie', ic: icons.movie, ready: true },
     ];
     const presets: [string, number, number][] = [
       ['Landscape HD', 1920, 1080], ['Portrait HD', 1080, 1920], ['Square', 2048, 2048],
@@ -181,14 +199,17 @@ export class Library {
       },
     }, h('span', { class: 'pr-name' }, n), h('span', { class: 'pr-size' }, `${pw} × ${ph}`)));
     let kind = 'canvas' as DocType;
-    const fps = h('select', { class: 'param-select' }, ...[6, 8, 12, 15, 24, 30].map((v) => h('option', { value: String(v), selected: v === 12 }, v + ' frames per second')));
+    const note = h('p', { class: 'pm-note nd-note' }, NOTES.canvas);
+    const fps = h('select', { class: 'param-select' }, ...[6, 8, 12, 15, 24, 25, 30].map((v) => h('option', { value: String(v), selected: v === 12 }, v + ' frames per second'))) as HTMLSelectElement;
     const fpsRow = h('label', { class: 'nd-label', style: { display: 'none' } }, 'Speed', fps);
     const typeEls = types.map((t) => {
       const el = h('button', { class: 'nd-type' + (t.t === 'canvas' ? ' active' : '') + (t.ready ? '' : ' soon'), disabled: !t.ready, onclick: () => {
         kind = t.t;
         typeEls.forEach((x) => x.classList.remove('active'));
         el.classList.add('active');
-        fpsRow.style.display = kind === 'animation' ? '' : 'none';
+        fpsRow.style.display = kind === 'animation' || kind === 'movie' ? '' : 'none';
+        fps.value = kind === 'movie' ? '24' : '12';
+        note.textContent = NOTES[kind] ?? '';
       } }, h('span', { class: 'ic', html: t.ic }), h('span', {}, t.name), t.ready ? null : h('span', { class: 'soon-tag' }, 'Later'));
       return el;
     });
@@ -198,7 +219,7 @@ export class Library {
       h('div', { class: 'nd-label' }, 'Size'),
       h('div', { class: 'nd-presets' }, ...presetBtns),
       h('div', { class: 'nd-custom' }, w, h('span', {}, '×'), hh, h('span', { class: 'nd-hint' }, 'px · up to 4096 on the long side')),
-      fpsRow,
+      fpsRow, note,
     );
     const r = await dialog({ title: 'New document', body, buttons: [{ label: 'Cancel', value: '' }, { label: 'Create', value: 'ok', primary: true }] });
     if (r !== 'ok') return;
@@ -210,10 +231,23 @@ export class Library {
     if (kind === 'animation') {
       const root = newAnimationTree();
       await store.saveDoc(meta, { id, root, workMargin: 0.7, frames: [{ id: uid(), root }], fps: +fps.value, current: 0 }, [], []);
+    } else if (kind === 'book') {
+      const root = newCanvasTree();
+      await store.saveDoc(meta, { id, root, workMargin: 0.7, frames: [{ id: uid(), root }], current: 0 }, [], []);
+    } else if (kind === 'movie') {
+      await store.saveDoc(meta, { id, root: newCanvasTree(), workMargin: 0.7, fps: +fps.value, movie: { clips: [], audio: [], ownSounds: true } }, [], []);
     } else await store.saveDoc(meta, { id, root: newCanvasTree(), workMargin: 0.7 }, [], []);
     this.openDoc(id);
   }
 }
+
+const TYPE_NAMES: Record<string, string> = { canvas: 'Canvas', animation: 'Animation', book: 'Book', movie: 'Movie' };
+const NOTES: Record<string, string> = {
+  canvas: 'One picture.',
+  animation: 'Frames that play in order, with sound.',
+  book: 'Pages, each its own picture. For comics and illustrated books. Exports as PDF.',
+  movie: 'Your Animations played one after another, like scenes in a film. The size is the video size.',
+};
 
 function timeAgo(t: number) {
   const s = (Date.now() - t) / 1000;

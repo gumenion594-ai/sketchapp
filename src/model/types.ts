@@ -84,6 +84,31 @@ export interface OnionSettings {
   outline: boolean;
 }
 
+/** A Movie scene: a link to an Animation (not a copy), clipped to frames start..end. */
+export interface MovieClip {
+  id: string;
+  doc: string;
+  start: number;
+  /** Last frame used (inclusive). */
+  end: number;
+  /** Into the next clip: cut, fade through black or white, or crossfade, over `length` movie frames. */
+  transition: { kind: 'cut' | 'fadeBlack' | 'fadeWhite' | 'crossfade'; length: number };
+}
+
+/** Extra audio placed anywhere along a Movie (seconds). */
+export interface MovieAudio {
+  id: string;
+  aid: string;
+  name: string;
+  start: number;
+  trimStart: number;
+  trimEnd: number;
+  duration: number;
+  volume: number;
+}
+
+export interface MovieData { clips: MovieClip[]; audio: MovieAudio[]; ownSounds: boolean }
+
 export interface DocData {
   id: string;
   /** Canvas documents: the tree. Animations: the first frame's tree (frames hold the rest). */
@@ -92,6 +117,8 @@ export interface DocData {
   fps?: number;
   current?: number;
   onion?: OnionSettings;
+  /** Movies: the linked Animations and extra audio. */
+  movie?: MovieData;
   /** Working area around the canvas, as a fraction of the canvas size on each side. */
   workMargin: number;
 }

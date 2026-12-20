@@ -45,6 +45,24 @@ export class FrameBox {
     this.onionBtn.addEventListener('click', (e) => { if (hold === -1) { hold = 0; e.stopImmediatePropagation(); } }, true);
     const onionMore = h('button', { class: 'fb-btn tiny', title: 'Onion skin settings', html: icons.chevronDown, onclick: () => this.onionMenu() });
     this.fpsBtn = h('button', { class: 'fb-chip', title: 'Frames per second', onclick: () => this.fpsMenu() });
+    if (ed.book) {
+      // Books: pages, no playback, frames per second, onion skin, scenes or sound
+      this.el = h('div', { class: 'framebox book' },
+        h('div', { class: 'fb-head' },
+          h('span', { class: 'fb-title', html: icons.pages }), h('span', { class: 'fb-name' }, 'Pages'), h('span', { class: 'fb-sp' }),
+          h('button', { class: 'fb-btn tiny', title: 'Close the Pages box', html: icons.close, onclick: onClose })),
+        this.strip,
+        h('div', { class: 'fb-controls' },
+          h('button', { class: 'fb-btn', title: 'Previous page (←)', html: icons.prevFrame, onclick: () => this.step(-1) }),
+          this.counter,
+          h('button', { class: 'fb-btn', title: 'Next page (→)', html: icons.nextFrame, onclick: () => this.step(1) }),
+          h('span', { class: 'fb-sp' }),
+          h('button', { class: 'btn small', title: 'Adds a blank page after this one', onclick: () => this.ed.addPage() }, h('span', { class: 'ic', html: icons.newPage }), 'Add page'),
+          h('button', { class: 'fb-btn danger', title: 'Delete this page', html: icons.trash, onclick: () => this.ed.deleteFrame() })),
+      );
+      this.refresh();
+      return;
+    }
     this.el = h('div', { class: 'framebox' },
       h('div', { class: 'fb-head' },
         h('span', { class: 'fb-title', html: icons.frames }), h('span', { class: 'fb-name' }, 'Frames'), this.sceneSel,
@@ -81,6 +99,7 @@ export class FrameBox {
 
   private thumbSize() {
     const W = this.ed.meta.width, H = this.ed.meta.height;
+    if (this.ed.book) return W >= H ? { w: 72, h: Math.max(18, Math.round(72 * H / W)) } : { w: Math.max(18, Math.round(72 * W / H)), h: 72 };
     return W >= H ? { w: 64, h: Math.max(16, Math.round(64 * H / W)) } : { w: Math.max(16, Math.round(64 * W / H)), h: 64 };
   }
 
@@ -115,7 +134,7 @@ export class FrameBox {
     // strip
     const shown = ed.shownFrame();
     const vis = ed.visibleFrames();
-    const keys = new Set(ed.selected.type !== 'canvas' ? keyframesOf(ed.frames, ed.selectedId) : []);
+    const keys = new Set(ed.anim && ed.selected.type !== 'canvas' ? keyframesOf(ed.frames, ed.selectedId) : []);
     const { w, h: hh } = this.thumbSize();
     let prevScene = '';
     const items = vis.map((i) => {

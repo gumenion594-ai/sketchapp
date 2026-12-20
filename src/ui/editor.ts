@@ -2,22 +2,23 @@
 
 import {
   Obj, ObjType, DocMeta, DocData, BLEND_NAMES, Blend, makeObj, findObj, findParent, cloneObj, walk, canHaveChildren,
-  FrameRec, OnionSettings, uid,
+  FrameRec, OnionSettings, uid, newCanvasTree,
 } from '../model/types';
 import { parseCurve, curveKind } from '../model/anim';
 import { editCurve } from './curveEditor';
 import { searchImages, Credit } from './imageSearch';
 import { copyForNewFrame, changedPaths, interpolateAround, byId, sceneOf, EASINGS, instanceChanges, applyInstChanges, InstChange } from '../model/anim';
 import { FrameBox } from './frames';
+import { sceneTransitionAt, composeAnimFrame } from '../engine/animFrames';
 import { SoundEditor } from './soundEditor';
 import { AudioBank, audioContext, soundClips, scheduleClips, renderMix, wavBlob, defaultSoundProps, Clip, SoundProps } from '../engine/audio';
-import { TRANSITIONS, applyTransition, transitionProgress } from '../engine/transitions';
+import { TRANSITIONS } from '../engine/transitions';
 import { TileLayer, TILE, copyTile, tileIsEmpty, parseKey, makeTile, TileCanvas, tileId, setTileId, markShared } from '../engine/tiles';
 import { Stroke, PenSettings, BrushDef, BUILTIN_BRUSHES, ERASER, Pt, onTipLoaded, preloadTips } from '../engine/brushes';
 import { brushEditor, allBrushes } from './brushEditor';
 import { floodMask, paintMask, FillPaint } from '../engine/fill';
 import { pointsPath, simplifyStroke, textBounds, EFFECTS, PATH_TYPES, setImageLoadedCallback } from '../engine/objects';
-import { Renderer, RenderEnv, workRect, renderExport, renderExportArea, sampleColor, renderFrame, cameraRect, findCamera, cameraMatrix } from '../engine/render';
+import { Renderer, RenderEnv, workRect, renderExport, renderExportArea, sampleColor, renderFrame, cameraRect, findCamera } from '../engine/render';
 import { History } from '../engine/history';
 import { store, TileRecord } from '../store/db';
 import { h, toast, popover, prompt, dialog } from './dom';
@@ -95,6 +96,10 @@ export class Editor {
   onion: OnionSettings = { ...DEFAULT_ONION };
   /** Scene shown in the frame strip and in playback (Scene object id), or null for all. */
   sceneFilter: string | null = null;
+  /** Book: pages use the same machinery as frames. */
+  book = false;
+  /** Animation or Book: the document has frames/pages. */
+  paged = false;
   playing: { timer: number; list: number[]; pos: number; startPos: number; t0: number; nodes: AudioScheduledSourceNode[] } | null = null;
   /** Imported sound files of this Animation. */
   bank = new AudioBank();
@@ -147,8 +152,10 @@ export class Editor {
 
   constructor(public meta: DocMeta, data: DocData, private onExit: () => void) {
     this.anim = meta.type === 'animation';
+    this.book = meta.type === 'book';
+    this.paged = this.anim || this.book;
     this.root = data.root;
-    if (this.anim) {
+    if (this.paged) {
       const recs = data.frames?.length ? data.frames : [{ id: uid(), root: data.root }];
       this.frames = recs.map((f) => ({ id: f.id, root: f.root, layers: new Map(), tiles: f.tiles }));
       this.cur = Math.max(0, Math.min(this.frames.length - 1, data.current ?? 0));
@@ -168,7 +175,7 @@ export class Editor {
     walk(this.root, (o) => { if (o.type === 'drawing' && !this.layers.has(o.id)) this.layers.set(o.id, new TileLayer()); });
     this.history = new History(100, () => this.updateUndoButtons());
     this.rawPush = this.history.push.bind(this.history);
-    if (this.anim) {
+    if (this.paged) {
       // every undo step happens on the frame it was made on: undo jumps back to that frame first
       this.history.push = (st) => {
         const fid = this.frames[this.cur].id;
@@ -205,7 +212,7 @@ export class Editor {
 
   // ---------- loading ----------
   async loadTiles(records: TileRecord[]) {
-    if (this.anim) {
+    if (this.paged) {
       // tiles are stored once by id; frames that share a tile point at the same id
       const byTid = new Map<string, TileCanvas>();
       await Promise.all(records.map(async (r) => {
@@ -431,7 +438,7 @@ export class Editor {
       const t = this.layers.get(objId)?.tiles.get(key);
       if (t) this.dirtyCanvases.add(t);
     }
-    if (this.anim) this.dirtyTiles.clear();
+    if (this.paged) this.dirtyTiles.clear();
   }
 
   goFrameId(fid: string) {
@@ -440,7 +447,7 @@ export class Editor {
   }
 
   goFrame(i: number) {
-    if (!this.anim) return;
+    if (!this.paged) return;
     i = Math.max(0, Math.min(this.frames.length - 1, i));
     if (i === this.cur && this.frames[i].root === this.root) return;
     if (this.stroke) this.endStroke(true);
@@ -468,7 +475,7 @@ export class Editor {
     return out.length ? out : this.frames.map((_, i) => i);
   }
 
-  private syncCur() { if (this.anim) this.frames[this.cur].root = this.root; }
+  private syncCur() { if (this.paged) this.frames[this.cur].root = this.root; }
 
   private insertFrame(f: LiveFrame, at: number, label: string) {
     const from = this.frames[this.cur].id;
@@ -486,6 +493,17 @@ export class Editor {
     const last = this.frames[this.frames.length - 1];
     const root = copyForNewFrame(last.root, null);
     this.insertFrame(this.frameFrom(root, last), this.frames.length, 'New frame');
+  }
+
+  /** Books: a new blank page right after this one (it does not copy the page). */
+  addPage() {
+    this.syncCur();
+    const root = newCanvasTree();
+    const layers = new Map<string, TileLayer>();
+    walk(root, (o) => { if (o.type === 'drawing') layers.set(o.id, new TileLayer()); });
+    this.insertFrame({ id: uid(), root, layers }, this.cur + 1, 'Add page');
+    const d = root.children.find((c) => c.type === 'drawing');
+    if (d) { this.selectedId = d.id; this.renderPanel(); }
   }
 
   /** New scene: a fresh frame with the same Defaults and an empty Scene. */
@@ -517,7 +535,7 @@ export class Editor {
   }
 
   deleteFrame(i = this.cur) {
-    if (this.frames.length <= 1) { toast('An Animation needs at least one frame'); return; }
+    if (this.frames.length <= 1) { toast(this.book ? 'A Book needs at least one page' : 'An Animation needs at least one frame'); return; }
     if (this.playing) this.stopPlay();
     this.syncCur();
     const f = this.frames[i];
@@ -537,7 +555,7 @@ export class Editor {
       this.markDirty();
     };
     doIt();
-    this.rawPush({ label: 'Delete frame', undo, redo: doIt });
+    this.rawPush({ label: this.book ? 'Delete page' : 'Delete frame', undo, redo: doIt });
   }
 
   moveFrame(from: number, to: number) {
@@ -633,36 +651,13 @@ export class Editor {
   allClips(): Clip[] { return soundClips(this.frames.map((_, i) => ({ root: this.frameRoot(i) }))); }
 
   /** Transition shown on frame i: the Scene's Transition acts on its last frames. */
-  transitionAt(i: number): { kind: string; p: number; next: number } | null {
-    const sid = sceneOf(this.frameRoot(i))?.id;
-    if (!sid) return null;
-    const same = (k: number) => k >= 0 && k < this.frames.length && sceneOf(this.frameRoot(k))?.id === sid;
-    let e = i; while (same(e + 1)) e++;
-    let s0 = i; while (same(s0 - 1)) s0--;
-    const tr = sceneOf(this.frameRoot(e))!.children.find((c) => c.type === 'transition' && c.visible);
-    if (!tr) return null;
-    const n = Math.max(1, Math.min(e - s0 + 1, Math.round(tr.props?.length ?? 6)));
-    if (i <= e - n) return null;
-    const kind = tr.props?.kind ?? 'fadeBlack';
-    return { kind, p: transitionProgress(kind, i - (e - n), n), next: e + 1 < this.frames.length ? e + 1 : -1 };
-  }
+  transitionAt(i: number) { return sceneTransitionAt((k) => this.frameRoot(k), this.frames.length, i); }
 
   /** A finished frame as played and exported: through its Camera, with its scene's Transition. */
   composeFrame(i: number, ctx: CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D, x: number, y: number, w: number, hh: number, renderer: Renderer) {
-    const root = this.frameRoot(i), f = this.frames[i];
-    const W = this.meta.width, H = this.meta.height;
-    ctx.save();
-    ctx.setTransform(1, 0, 0, 1, 0, 0);
-    ctx.beginPath(); ctx.rect(x, y, w, hh); ctx.clip();
-    ctx.fillStyle = '#000'; ctx.fillRect(x, y, w, hh);
-    const m = new DOMMatrix().translate(x, y).multiply(cameraMatrix(root, W, H, w, hh));
-    renderer.render(ctx, m, ctx.canvas.width, ctx.canvas.height, root, { ...this.envNoStroke(), layers: f.layers, exporting: true, clipToCanvas: true, stroke: null });
-    ctx.restore();
-    const t = this.transitionAt(i);
-    if (t) {
-      const next = t.next >= 0 ? renderFrame(this.frameRoot(t.next), { ...this.envNoStroke(), layers: this.frames[t.next].layers }, Math.max(1, Math.round(w)), Math.max(1, Math.round(hh))) : null;
-      applyTransition(ctx, t.kind, t.p, next, x, y, w, hh);
-    }
+    const frames = this.frames.map((f, k) => ({ root: this.frameRoot(k), layers: f.layers }));
+    const e = this.envNoStroke();
+    composeAnimFrame(frames, { docW: e.docW, docH: e.docH, margin: e.margin, marginY: e.marginY }, i, ctx, x, y, w, hh, renderer);
   }
 
   /** Changes made across several frames (sounds) as one undo step. */
@@ -783,7 +778,7 @@ export class Editor {
   }
 
   private afterTreeChange() {
-    if (this.anim) this.frames[this.cur].root = this.root;
+    if (this.paged) this.frames[this.cur].root = this.root;
     walk(this.root, (o) => { if (o.type === 'drawing') this.layerFor(o); });
     if (!findObj(this.root, this.selectedId)) this.selectedId = this.root.id;
     if (this.objectViewId) {
@@ -797,7 +792,7 @@ export class Editor {
 
   markDirty() {
     this.treeVersion++;
-    if (this.anim) this.frameBox?.invalidate([this.frames[this.cur].id]);
+    if (this.paged) this.frameBox?.invalidate([this.frames[this.cur].id]);
     this.docDirty = true;
     clearTimeout(this.saveTimer);
     this.saveTimer = window.setTimeout(() => this.save(), 1500);
@@ -808,7 +803,7 @@ export class Editor {
     const top = h('div', { class: 'topbar' });
     const backBtn = h('button', { class: 'tb-btn', title: 'Library', html: icons.back, onclick: () => this.exit() });
     const title = h('button', { class: 'doc-title', onclick: () => this.renameDoc() },
-      h('span', { class: 'dt-name' }, this.meta.name), h('span', { class: 'dt-sub' }, `${this.anim ? 'Animation' : 'Canvas'} · ${this.meta.width} × ${this.meta.height} px`));
+      h('span', { class: 'dt-name' }, this.meta.name), h('span', { class: 'dt-sub' }, `${this.anim ? 'Animation' : this.book ? 'Book' : 'Canvas'} · ${this.meta.width} × ${this.meta.height} px`));
     const caret = '<svg class="caret" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round"><path d="M6 9l6 6 6-6"/></svg>';
     this.toolBtns.move = h('button', { class: 'tb-btn', title: 'Move (V) · tap an object to select it', html: icons.move, onclick: () => this.setTool(this.settings.tool === 'move' ? 'pen' : 'move') });
     this.toolBtns.lasso = h('button', { class: 'tb-btn', title: 'Lasso (L) · draw around part of a Drawing, then drag it', html: icons.lasso, onclick: () => this.setTool(this.settings.tool === 'lasso' ? 'pen' : 'lasso') });
@@ -874,20 +869,21 @@ export class Editor {
     );
     const panel = h('div', { class: 'panel' }, this.paramBox, h('div', { class: 'panel-head' }, 'Objects'), this.panelList, actions);
     let framesBtn: HTMLElement | null = null;
-    if (this.anim) {
+    if (this.paged) {
       const setOpen = (open: boolean) => {
         this.frameBox!.el.style.display = open ? '' : 'none';
         framesBtn!.classList.toggle('active', open);
         localStorage.setItem('sketchapp.framebox', open ? '1' : '0');
       };
-      framesBtn = h('button', { class: 'tb-btn', title: 'Frames box', html: icons.frames, onclick: () => setOpen(this.frameBox!.el.style.display === 'none') });
+      framesBtn = h('button', { class: 'tb-btn', title: this.book ? 'Pages box' : 'Frames box', html: icons.frames, onclick: () => setOpen(this.frameBox!.el.style.display === 'none') });
       this.frameBox = new FrameBox(this, () => setOpen(false));
       panel.prepend(this.frameBox.el);
       setOpen(localStorage.getItem('sketchapp.framebox') !== '0');
+      if (this.book) framesBtn.innerHTML = icons.pages;
       top.querySelector('.tb-right')!.prepend(framesBtn);
     }
 
-    this.el = h('div', { class: 'editor' + (this.anim ? ' anim' : '') }, top, h('div', { class: 'editor-body' }, tools, this.stageWrap, panel));
+    this.el = h('div', { class: 'editor' + (this.anim ? ' anim' : '') + (this.book ? ' book' : '') }, top, h('div', { class: 'editor-body' }, tools, this.stageWrap, panel));
     parent.append(this.el);
 
     this.bindInput();
@@ -1584,8 +1580,8 @@ export class Editor {
     else if (k === 'g') this.setTool('fill');
     else if (k === 'enter' && this.anim && !this.floating && !this.pointsDraft) { if (this.playing) this.stopPlay(); else this.play(); }
     else if (k === 'enter') { this.finishPoints(); this.dropFloating(); }
-    else if (this.anim && (k === 'arrowleft' || k === ',')) this.frameBox?.step(-1);
-    else if (this.anim && (k === 'arrowright' || k === '.')) this.frameBox?.step(1);
+    else if (this.paged && (k === 'arrowleft' || k === ',')) this.frameBox?.step(-1);
+    else if (this.paged && (k === 'arrowright' || k === '.')) this.frameBox?.step(1);
     else if (k === '0') this.fit();
     else if (k === 'escape' && (this.floating || this.pointsDraft || this.outlineFor)) { this.dropFloating(); this.finishPoints(); this.outlineFor = null; }
     else if (k === 'escape' && this.exportView) this.setExportView(false);
@@ -3332,6 +3328,7 @@ export class Editor {
     this.finishPoints();
     this.dropFloating();
     if (this.anim) { await this.animExportDialog(); return; }
+    if (this.book) { await this.bookExportDialog(); return; }
     const scaleSel = h('select', { class: 'param-select' },
       h('option', { value: '1' }, `Full size (${this.meta.width} × ${this.meta.height})`),
       h('option', { value: '0.5' }, `Half size (${Math.round(this.meta.width / 2)} × ${Math.round(this.meta.height / 2)})`),
@@ -3354,6 +3351,55 @@ export class Editor {
     const a = h('a', { href: URL.createObjectURL(blob), download: `${this.meta.name}.${fmt.value === 'jpeg' ? 'jpg' : 'png'}` });
     document.body.append(a); a.click(); a.remove();
     setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+    toast('Exported');
+  }
+
+  /** Books: every page as a PDF, all pages as PNG pictures, or this page as PNG. */
+  private async bookExportDialog() {
+    this.syncCur();
+    const W = this.meta.width, H = this.meta.height;
+    const fmt = h('select', { class: 'param-select' },
+      h('option', { value: 'pdf' }, `PDF (${this.frames.length} page${this.frames.length === 1 ? '' : 's'})`), h('option', { value: 'png' }, 'PNG pages (.zip)'), h('option', { value: 'page' }, 'This page as PNG'));
+    const scaleSel = h('select', { class: 'param-select' },
+      h('option', { value: '1' }, `Full size (${W} × ${H})`), h('option', { value: '0.5' }, `Half size (${Math.round(W / 2)} × ${Math.round(H / 2)})`));
+    const body = h('div', { class: 'export-form' }, h('label', {}, 'Format', fmt), h('label', {}, 'Size', scaleSel),
+      h('p', { class: 'dialog-text' }, 'Each page as drawn inside the red outline. Reference and hidden objects and the working area are left out.'));
+    const r = await dialog({ title: 'Export book', body, buttons: [{ label: 'Cancel', value: '' }, { label: 'Export', value: 'ok', primary: true }] });
+    if (r !== 'ok') return;
+    const sc = +scaleSel.value;
+    const save = (blob: Blob, ext: string) => {
+      const a = h('a', { href: URL.createObjectURL(blob), download: `${this.meta.name}.${ext}` });
+      document.body.append(a); a.click(); a.remove();
+      setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+    };
+    const pageCanvas = (i: number, white = false) => {
+      const c = renderExport(this.frameRoot(i), { ...this.envNoStroke(), layers: this.frames[i].layers }, sc);
+      if (!white) return c;
+      // PDF pictures have no see-through parts: pages without a background become white
+      const w = new OffscreenCanvas(c.width, c.height), x = w.getContext('2d')!;
+      x.fillStyle = '#fff'; x.fillRect(0, 0, c.width, c.height); x.drawImage(c, 0, 0);
+      return w;
+    };
+    if (fmt.value === 'page') { save(await pageCanvas(this.cur).convertToBlob({ type: 'image/png' }), 'png'); toast('Exported'); return; }
+    toast('Exporting…');
+    if (fmt.value === 'pdf') {
+      const { makePdf } = await import('../engine/pdf');
+      const pages = [];
+      for (let i = 0; i < this.frames.length; i++) {
+        const c = pageCanvas(i, true);
+        pages.push({ jpeg: new Uint8Array(await (await c.convertToBlob({ type: 'image/jpeg', quality: 0.92 })).arrayBuffer()), w: c.width, h: c.height });
+        await new Promise((res) => setTimeout(res, 0));
+      }
+      save(makePdf(pages, this.meta.name, 0.75 / sc), 'pdf');
+    } else {
+      const { zipSync } = await import('fflate');
+      const files: Record<string, Uint8Array> = {};
+      const name = this.meta.name.replace(/[^\w-]+/g, '_');
+      for (let i = 0; i < this.frames.length; i++) {
+        files[`${name}_page_${String(i + 1).padStart(3, '0')}.png`] = new Uint8Array(await (await pageCanvas(i).convertToBlob({ type: 'image/png' })).arrayBuffer());
+      }
+      save(new Blob([zipSync(files, { level: 0 }).slice()], { type: 'application/zip' }), 'zip');
+    }
     toast('Exported');
   }
 
@@ -3444,7 +3490,7 @@ export class Editor {
     if (!this.docDirty) return;
     clearTimeout(this.saveTimer);
     this.docDirty = false;
-    if (this.anim) { await this.saveAnim(); return; }
+    if (this.paged) { await this.saveAnim(); return; }
     const dirty = [...this.dirtyTiles];
     this.dirtyTiles.clear();
     this.saving = (async () => {
@@ -3532,7 +3578,7 @@ export class Editor {
   }
 
   private async collectGarbage() {
-    if (this.anim) return;
+    if (this.paged) return;
     const live = new Set<string>();
     walk(this.root, (o) => live.add(o.id));
     const ids = await store.tileIds(this.meta.id);
@@ -3548,7 +3594,7 @@ export class Editor {
   }
 
   destroy() {
-    if (this.playing) clearTimeout(this.playing.timer);
+    if (this.playing) { cancelAnimationFrame(this.playing.timer); this.stopAudio(); }
     this.stopTips();
     window.removeEventListener('keydown', this.onKey);
     window.removeEventListener('keyup', this.onKeyUp);

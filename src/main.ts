@@ -1,12 +1,13 @@
 import './styles.css';
 import { Library } from './ui/library';
 import { Editor } from './ui/editor';
+import { MovieEditor } from './ui/movieEditor';
 import { store } from './store/db';
 import { toast } from './ui/dom';
 
 const app = document.getElementById('app')!;
 let library: Library | null = null;
-let editor: Editor | null = null;
+let editor: Editor | MovieEditor | null = null;
 
 async function showLibrary() {
   editor = null;
@@ -19,9 +20,17 @@ async function openDoc(id: string) {
   if (!meta || !data) { toast('Could not open that document'); return; }
   library?.destroy();
   library = null;
-  editor = new Editor(meta, data, () => { showLibrary(); });
-  await editor.loadTiles(tiles);
-  editor.mount(app);
+  if (meta.type === 'movie') {
+    const m = new MovieEditor(meta, data, () => { showLibrary(); }, (id) => { void openDoc(id); });
+    editor = m;
+    await m.load(tiles);
+    m.mount(app);
+    return;
+  }
+  const ed = new Editor(meta, data, () => { showLibrary(); });
+  editor = ed;
+  await ed.loadTiles(tiles);
+  ed.mount(app);
 }
 
 // Keep the browser from zooming or scrolling the page on the tablet.
@@ -31,6 +40,6 @@ document.addEventListener('touchmove', (e) => { if ((e.target as HTMLElement).cl
 // Ask the browser to keep this site's storage (test drawings) instead of clearing it under pressure.
 navigator.storage?.persist?.().catch(() => {});
 
-window.addEventListener('beforeunload', () => { editor?.save(); });
+window.addEventListener('beforeunload', () => { void editor?.save(); });
 
 showLibrary();
