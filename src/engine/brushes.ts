@@ -433,6 +433,17 @@ export class Stroke {
   /** Where the paper grain sits for this stroke: shifted and turned per stroke (from its first point),
    *  so going over a spot again fills the white specks in instead of hitting the same ones. */
   private grainAt: DOMMatrix | null = null;
+  /** Area painted since the last takeDirty() (in the target's coordinates), so the screen can redraw only that. */
+  private dirtyBox: { x0: number; y0: number; x1: number; y1: number } | null = null;
+
+  private mark(x0: number, y0: number, x1: number, y1: number) {
+    const d = this.dirtyBox;
+    if (!d) this.dirtyBox = { x0, y0, x1, y1 };
+    else { d.x0 = Math.min(d.x0, x0); d.y0 = Math.min(d.y0, y0); d.x1 = Math.max(d.x1, x1); d.y1 = Math.max(d.y1, y1); }
+  }
+
+  /** What was painted since the last call (null = nothing), and forgets it. */
+  takeDirty() { const d = this.dirtyBox; this.dirtyBox = null; return d; }
   private dir = 0;
   private carries: (Carry | null)[] = [];
   private rgb: [number, number, number];
@@ -619,6 +630,7 @@ export class Stroke {
     const hw = aspect >= 1 ? r : r * aspect, hh = aspect >= 1 ? r / aspect : r;
     const rx = hw, ry = hh * d.roundness;
     const ext = Math.hypot(rx, ry) + 2;
+    this.mark(x - ext, y - ext, x + ext, y + ext);
 
     if (d.mode === 'erase') {
       this.target.layer.forRect(x - ext, y - ext, x + ext, y + ext, false, (ctx, _tx, _ty, key) => {
@@ -725,6 +737,7 @@ export class Stroke {
     g.setTransform(1, 0, 0, 1, 0, 0);
     g.globalCompositeOperation = 'source-over';
     const strength = Math.min(1, alpha * this.settings.opacity);
+    this.mark(x0, y0, x0 + S, y0 + S);
     layer.forRect(x0, y0, x0 + S, y0 + S, true, (ctx, _tx, _ty, key) => {
       if (!this.touched.has(key)) { this.touched.add(key); this.target.beforeTouch(key, layer.tiles.has(key)); }
       ctx.globalAlpha = strength;

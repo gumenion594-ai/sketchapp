@@ -53,6 +53,8 @@ interface Settings {
 const WORK_MARGIN = 0.7;
 
 const SETTINGS_KEY = 'sketchapp.toolSettings';
+const PERF: Record<string, unknown> | null = typeof localStorage !== 'undefined' && localStorage.getItem('sketchapp.perf')
+  ? ((window as unknown as Record<string, unknown>).__sketchPerf = { times: [] as number[] }) as Record<string, unknown> : null;
 
 function loadSettings(): Settings {
   const pens: Record<string, PenSettings> = Object.fromEntries(BUILTIN_BRUSHES.map((b) => [b.id, { ...b.defaults }]));
@@ -971,6 +973,9 @@ export class Editor {
 
     // stage
     this.stage = h('canvas', { class: 'stage' });
+    // low-latency canvas: the pen's pixels reach the screen without waiting for the page compositor
+    this.stage.getContext('2d', { desynchronized: true });
+    if (PERF) (PERF as any).ed = this;
     this.zoomLabel = h('button', { class: 'zoom-label', title: 'Tap to fit to screen', onclick: () => this.fit() });
     this.lassoBar = h('div', { class: 'lasso-bar' },
       h('button', { class: 'btn small', onclick: () => this.duplicateFloating() }, h('span', { class: 'ic', html: icons.duplicate }), 'Duplicate'),
@@ -1093,15 +1098,65 @@ export class Editor {
     this.renderPanel();
   }
 
-  requestRender() {
+  /** Device-pixel area to redraw on the next frame; null = the whole screen. */
+  private dirty: { x0: number; y0: number; x1: number; y1: number } | null = null;
+  private fullRedraw = true;
+  private partRenderer = new Renderer();
+  private partCanvas: OffscreenCanvas | null = null;
+
+  /** Redraw on the next frame. `area` (device pixels) limits it to that part when nothing else changed. */
+  requestRender(area?: { x0: number; y0: number; x1: number; y1: number }) {
+    if (!area) this.fullRedraw = true;
+    else if (!this.dirty) this.dirty = { ...area };
+    else { const d = this.dirty; d.x0 = Math.min(d.x0, area.x0); d.y0 = Math.min(d.y0, area.y0); d.x1 = Math.max(d.x1, area.x1); d.y1 = Math.max(d.y1, area.y1); }
     if (this.raf) return;
-    this.raf = requestAnimationFrame(() => { this.raf = 0; this.draw(); });
+    this.raf = requestAnimationFrame(() => {
+      this.raf = 0;
+      const t0 = performance.now();
+      const part = this.fullRedraw ? null : this.dirty;
+      this.fullRedraw = false; this.dirty = null;
+      this.draw(part);
+      // timing for performance checks (only when the debug flag is set)
+      if (PERF) (PERF.times as number[]).push(performance.now() - t0);
+    });
   }
 
-  private draw() {
+  /**
+   * Screen area (device pixels) a stroke painted since the last frame, or undefined when the whole
+   * screen must be redrawn (effects that look at neighbouring pixels, onion skin, playback...).
+   */
+  private strokeDirty(o: Obj): { x0: number; y0: number; x1: number; y1: number } | undefined {
+    const b = this.stroke?.stroke.takeDirty();
+    if (!b) return undefined;
+    if (this.playing || this.exportView || this.objectViewId || this.solo || (this.anim && this.onion.on)) return undefined;
+    let effect = false;
+    walk(this.root, (x) => { if (x.type === 'effect' && x.visible) effect = true; });
+    if (effect) return undefined;
+    const m = new DOMMatrix().scale(devicePixelRatio || 1, devicePixelRatio || 1).multiply(this.view);
+    const pts = [[b.x0, b.y0], [b.x1, b.y0], [b.x0, b.y1], [b.x1, b.y1]].map(([x, y]) => new DOMPoint(x + o.x, y + o.y).matrixTransform(m));
+    return {
+      x0: Math.floor(Math.min(...pts.map((q) => q.x))) - 3, y0: Math.floor(Math.min(...pts.map((q) => q.y))) - 3,
+      x1: Math.ceil(Math.max(...pts.map((q) => q.x))) + 3, y1: Math.ceil(Math.max(...pts.map((q) => q.y))) + 3,
+    };
+  }
+
+  private draw(part: { x0: number; y0: number; x1: number; y1: number } | null = null) {
     const ctx = this.stage.getContext('2d')!;
     const dpr = devicePixelRatio || 1;
     const w = this.stage.width, hh = this.stage.height;
+    // only part of the screen changed (a stroke): clip everything to it and render just that piece
+    let px = 0, py = 0, pw = 0, ph = 0;
+    if (part) {
+      px = Math.max(0, part.x0); py = Math.max(0, part.y0);
+      pw = Math.min(w, part.x1) - px; ph = Math.min(hh, part.y1) - py;
+      if (pw <= 0 || ph <= 0) return;
+      if (pw * ph > w * hh * 0.6) part = null; // most of the screen anyway
+    }
+    if (part) { ctx.save(); ctx.beginPath(); ctx.rect(px, py, pw, ph); ctx.clip(); }
+    try { this.drawScene(ctx, dpr, w, hh, part ? { px, py, pw, ph } : null); } finally { if (part) ctx.restore(); }
+  }
+
+  private drawScene(ctx: CanvasRenderingContext2D, dpr: number, w: number, hh: number, part: { px: number; py: number; pw: number; ph: number } | null) {
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.globalAlpha = 1;
     ctx.globalCompositeOperation = 'source-over';
@@ -1129,7 +1184,19 @@ export class Editor {
     }
 
     const root = this.objectViewId ? this.isolatedTree(this.objectViewId) : this.solo ? this.soloTree() : this.root;
-    this.renderer.render(ctx, m, w, hh, root, env);
+    if (part) {
+      // render just this piece into a small canvas (sizes rounded up so it can be reused)
+      const cw = Math.ceil(part.pw / 128) * 128, ch = Math.ceil(part.ph / 128) * 128;
+      if (!this.partCanvas || this.partCanvas.width < cw || this.partCanvas.height < ch) this.partCanvas = new OffscreenCanvas(Math.max(cw, this.partCanvas?.width ?? 0), Math.max(ch, this.partCanvas?.height ?? 0));
+      const pc = this.partCanvas, pctx = pc.getContext('2d')!;
+      pctx.setTransform(1, 0, 0, 1, 0, 0);
+      pctx.clearRect(0, 0, pc.width, pc.height);
+      this.partRenderer.render(pctx, new DOMMatrix().translate(-part.px, -part.py).multiply(m), pc.width, pc.height, root, env);
+      ctx.save();
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      ctx.drawImage(pc, 0, 0, part.pw, part.ph, part.px, part.py, part.pw, part.ph);
+      ctx.restore();
+    } else this.renderer.render(ctx, m, w, hh, root, env);
     if (this.anim && this.onion.on && !this.objectViewId) this.drawOnion(ctx, m, w, hh);
 
     ctx.setTransform(m);
@@ -1982,7 +2049,7 @@ export class Editor {
         const dd = this.toDoc(q.x, q.y);
         this.stroke.stroke.add(dd.x - o.x, dd.y - o.y, this.pressure(ev));
       }
-      this.requestRender();
+      this.requestRender(this.strokeDirty(o));
     }
   }
 
