@@ -3229,8 +3229,14 @@ export class Editor {
         if (P.look === 'dotted') { num('Dot spacing', 'spacing', 14, 4, 200, 1, (v) => v + ' px'); num('Dot size', 'dotSize', 0.9, 0.1, 1.5, 0.05, pct); chk('Scattered', 'scattered'); }
         break;
       case 'hatching':
-        sel('Mode', 'mode', 'simple', [['simple', 'Lines'], ['double', 'Cross-hatch'], ['dots', 'Dots'], ['concentric', 'Circles']]);
-        if (P.mode !== 'concentric') num('Angle', 'angle', 45, 0, 180, 1, (v) => v + '°');
+        sel('Mode', 'mode', 'simple', [['simple', 'Lines'], ['double', 'Cross-hatch'], ['dots', 'Dots'], ['concentric', 'Circles'], ['shape', 'Follow the shape']]);
+        if (P.mode === 'shape') {
+          const par = findParent(this.root, o.id);
+          box.append(h('p', { class: 'pm-note' }, par && (par.type === 'shape' || par.type === 'cutout')
+            ? 'Draws bigger and bigger copies of the ' + (par.type === 'shape' ? 'Shape' : 'Cutout') + ' around it, out to its parent.'
+            : 'Put this Hatching inside a Shape or Cutout to follow its outline. Until then it draws lines.'));
+        }
+        if (P.mode !== 'concentric' && P.mode !== 'shape') num('Angle', 'angle', 45, 0, 180, 1, (v) => v + '°');
         if (P.mode === 'double') num('Second angle', 'angle2', 135, 0, 180, 1, (v) => v + '°');
         if (P.mode === 'concentric') box.append(h('p', { class: 'pm-note' }, 'Drag the centre handle on the canvas.'));
         num('Spacing', 'spacing', 16, 2, 200, 1, (v) => v + ' px');

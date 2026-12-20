@@ -43,9 +43,10 @@ export function simplifyStroke(pts: P2[], tolerance: number, closed: boolean): P
     const [a, b] = stack.pop()!;
     let best = -1, bd = 0;
     const ax = pts[a].x, ay = pts[a].y, dx = pts[b].x - ax, dy = pts[b].y - ay;
-    const len = Math.hypot(dx, dy) || 1;
+    const len = Math.hypot(dx, dy);
     for (let i = a + 1; i < b; i++) {
-      const d = Math.abs((pts[i].x - ax) * dy - (pts[i].y - ay) * dx) / len;
+      // an outline that ends where it began: measure from that point instead of a line
+      const d = len < 1e-6 ? Math.hypot(pts[i].x - ax, pts[i].y - ay) : Math.abs((pts[i].x - ax) * dy - (pts[i].y - ay) * dx) / len;
       if (d > bd) { bd = d; best = i; }
     }
     if (best > 0 && bd > tolerance) { keep[best] = 1; stack.push([a, best], [best, b]); }
@@ -156,7 +157,7 @@ export function getImage(src: string): HTMLImageElement | null {
  * Draws an object's own look. ctx is already transformed to document space
  * (with the object's x/y offset applied). `area` is what fills cover.
  */
-export function drawLook(o: Obj, ctx: AnyCtx, area: Rect, scale: number): void {
+export function drawLook(o: Obj, ctx: AnyCtx, area: Rect, scale: number, parent?: Obj): void {
   const p = (o.props ?? {}) as Record<string, any>;
   switch (o.type) {
     case 'gradient': drawGradient(p, ctx, area); break;
@@ -172,7 +173,10 @@ export function drawLook(o: Obj, ctx: AnyCtx, area: Rect, scale: number): void {
       break;
     }
     case 'noise': drawNoise(o, p, ctx, area); break;
-    case 'hatching': drawHatching(p, ctx, area, scale); break;
+    case 'hatching':
+      if (p.mode === 'shape' && followsShape(parent)) drawShapeRings(o, parent!, ctx, area);
+      else drawHatching(p, ctx, area, scale);
+      break;
     case 'fractal': drawFractal(o, p, ctx, area); break;
     case 'line': {
       const pts = p.points as P2[] | undefined;
@@ -365,6 +369,48 @@ function drawHatching(p: Record<string, any>, ctx: AnyCtx, area: Rect, scale: nu
     for (let r = sp; r < far + sp; r += sp) { ctx.beginPath(); ctx.arc(ccx, ccy, r, 0, Math.PI * 2); ctx.stroke(); }
   } else lines(p.angle ?? 45);
   void scale;
+}
+
+// Follow the shape: copies of the parent Shape/Cutout outline, each bigger by the
+// spacing. Ring k is a fat stroke of the outline (width 2d+t) minus a slightly thinner
+// one (2d-t); drawn from the outside in so each erase only clears what's still to come.
+// Miter joins keep corners sharp, so a triangle gives bigger triangles.
+export function followsShape(parent?: Obj): boolean {
+  return !!parent && (parent.type === 'shape' || parent.type === 'cutout') && (parent.props as any)?.points?.length > 2;
+}
+
+/** Draws the rings with ctx set up for `o` (translated by o.x/o.y). Children are clipped by the parent's grandparent, not the parent. */
+export function drawShapeRings(o: Obj, parent: Obj, ctx: AnyCtx, area: Rect, solid = false) {
+  const p = (o.props ?? {}) as Record<string, any>, pp = (parent.props ?? {}) as Record<string, any>;
+  const pts = pp.points as P2[];
+  const sp = Math.max(2, p.spacing ?? 16), th = Math.max(0.3, p.thickness ?? 2);
+  const dx = parent.x - o.x, dy = parent.y - o.y;
+  let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+  for (const { x, y } of pts) { x0 = Math.min(x0, x + dx); y0 = Math.min(y0, y + dy); x1 = Math.max(x1, x + dx); y1 = Math.max(y1, y + dy); }
+  // far enough to reach every corner of the area from the shape
+  const far = Math.max(area.x + area.w - x0, x1 - area.x, area.y + area.h - y0, y1 - area.y, 0);
+  const n = Math.min(600, Math.ceil(far / sp) + 1);
+  const path = new Path2D();
+  path.addPath(pointsPath(pts, pp.smooth ?? 0.5, true), new DOMMatrix().translate(dx, dy));
+  const cv = ctx.canvas as OffscreenCanvas;
+  const buf = new OffscreenCanvas(cv.width, cv.height).getContext('2d')!;
+  buf.setTransform(ctx.getTransform());
+  buf.lineJoin = 'miter'; buf.miterLimit = 60;
+  buf.strokeStyle = buf.fillStyle = solid ? '#000' : (p.color || '#1d1d1f');
+  for (let k = n; k >= 1; k--) {
+    const d = k * sp;
+    buf.globalCompositeOperation = 'source-over';
+    buf.lineWidth = 2 * d + th; buf.stroke(path);
+    buf.globalCompositeOperation = 'destination-out';
+    buf.lineWidth = Math.max(0.01, 2 * d - th); buf.stroke(path);
+  }
+  // the fat strokes also reach inside the outline: keep only what's outside
+  buf.fill(path);
+  ctx.save();
+  if (!solid) ctx.globalAlpha *= p.opacity ?? 1;
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.drawImage(buf.canvas, 0, 0);
+  ctx.restore();
 }
 
 // ------------------------------------------------------------------ fractals

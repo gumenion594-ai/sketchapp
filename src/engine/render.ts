@@ -7,7 +7,7 @@
 import { Obj } from '../model/types';
 import { TileLayer, TILE, parseKey } from './tiles';
 import type { Stroke } from './brushes';
-import { drawLook, drawMask, applyEffect, FILL_TYPES } from './objects';
+import { drawLook, drawMask, applyEffect, FILL_TYPES, followsShape, drawShapeRings } from './objects';
 
 type AnyCtx = CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D;
 
@@ -91,7 +91,7 @@ class Pass {
     buf.clip();
     buf.setTransform(1, 0, 0, 1, 0, 0);
     const hidden = !root.visible;
-    for (const c of root.children) this.node(c, buf, 1, hidden);
+    for (const c of root.children) this.node(c, buf, 1, hidden, root);
     buf.restore();
     this.composite(this.out, buf.canvas, 1, 'source-over');
   }
@@ -102,7 +102,7 @@ class Pass {
 
   private get scale() { return Math.hypot(this.m.a, this.m.b) || 1; }
 
-  private node(o: Obj, out: AnyCtx, level: number, ancestorHidden: boolean) {
+  private node(o: Obj, out: AnyCtx, level: number, ancestorHidden: boolean, parent?: Obj) {
     if (this.skip(o)) return;
     const shown = o.visible && (!ancestorHidden || o.ignoreParentHide);
     if (o.type === 'effect') {
@@ -114,15 +114,15 @@ class Pass {
     const kids = o.children.filter((c) => !this.skip(c));
 
     if (!kids.length) {
-      if (shown) this.content(o, out, o.opacity, o.blend);
+      if (shown) this.content(o, out, o.opacity, o.blend, parent);
       return;
     }
     // Quick exit: nothing visible in this subtree
     if (!shown && !kids.some((c) => anyShown(c, true))) return;
 
     const buf = this.pool.get(level, this.w, this.h);
-    if (shown) this.content(o, buf, 1, 'source-over');
-    for (const c of kids) this.node(c, buf, level + 1, kidsHidden);
+    if (shown) this.content(o, buf, 1, 'source-over', parent);
+    for (const c of kids) this.node(c, buf, level + 1, kidsHidden, o);
     if (!NO_CLIP.includes(o.type)) {
       // children (and effects) only show inside this object's area
       const mask = this.pool.get(level + 1, this.w, this.h);
@@ -146,6 +146,15 @@ class Pass {
       const layer = this.env.layers.get(o.id);
       if (layer) this.tiles(ctx, layer, o, this.m.translate(o.x, o.y));
     } else drawMask(o, ctx, this.area(o), this.scale, workRect(this.env));
+    if (o.type === 'shape' && followsShape(o)) {
+      // a follow-the-shape Hatching inside a Shape draws around it, outside the Shape:
+      // its rings are let through, so only the Shape's own parent bounds them
+      for (const c of o.children) {
+        if (c.type !== 'hatching' || (c.props as any)?.mode !== 'shape' || !c.visible || this.skip(c)) continue;
+        ctx.setTransform(this.m.translate(c.x, c.y));
+        drawShapeRings(c, o, ctx, this.area(c), true);
+      }
+    }
     ctx.restore();
   }
 
@@ -159,7 +168,7 @@ class Pass {
   }
 
   /** Draws an object's own content (not its children). */
-  private content(o: Obj, ctx: AnyCtx, alpha: number, blend: GlobalCompositeOperation) {
+  private content(o: Obj, ctx: AnyCtx, alpha: number, blend: GlobalCompositeOperation, parent?: Obj) {
     if (alpha <= 0 || NO_CLIP.includes(o.type) || o.type === 'camera' || o.type === 'sound' || o.type === 'transition') return;
     ctx.save();
     ctx.globalAlpha = alpha;
@@ -176,7 +185,7 @@ class Pass {
       const ar = this.area(o);
       // fills stay inside their area (the canvas for top-level ones)
       if (FILL_TYPES.includes(o.type)) { ctx.beginPath(); ctx.rect(ar.x, ar.y, ar.w, ar.h); ctx.clip(); }
-      drawLook(o, ctx, ar, this.scale);
+      drawLook(o, ctx, ar, this.scale, parent);
     } else if (o.type === 'drawing') {
       const layer = this.env.layers.get(o.id);
       const mm = this.m.translate(o.x, o.y);
