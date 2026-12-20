@@ -41,7 +41,7 @@ interface Settings {
   shape: ShapeKind;
   pointsSmooth: number; // 0..1, how smooth draw-by-points curves are
   straighten: { on: boolean; snapAngle: boolean; leaveCurves: boolean; taper: boolean };
-  fill: { mode: 'color' | 'gradient'; color2: string; tolerance: number; grow: number };
+  fill: { mode: 'color' | 'gradient'; color2: string; tolerance: number; grow: number; gap: number };
   symmetry: { mode: 'off' | 'line' | 'radial'; angle: number; count: number };
   perspective: { mode: 0 | 1 | 2 | 3 };
   /** Shadow and light pen tint, per brush id. */
@@ -59,7 +59,7 @@ function loadSettings(): Settings {
     tool: 'pen', pen: 'pen', pens, eraser: { ...ERASER.defaults }, color: '#1d1d1f',
     shape: 'circle', pointsSmooth: 0.5,
     straighten: { on: false, snapAngle: true, leaveCurves: false, taper: false },
-    fill: { mode: 'color', color2: '#ffffff', tolerance: 24, grow: 1 },
+    fill: { mode: 'color', color2: '#ffffff', tolerance: 24, grow: 1, gap: 8 },
     symmetry: { mode: 'off', angle: 90, count: 6 },
     perspective: { mode: 0 },
     tints: {},
@@ -1478,6 +1478,7 @@ export class Editor {
       h('div', { class: 'pm-title' }, 'Fill'), seg, gradRow,
       slider('Tolerance', f.tolerance, 0, 128, 1, (v) => { f.tolerance = v; this.saveSettings(); }, (v) => String(v)),
       slider('Grow under lines', f.grow, 0, 6, 1, (v) => { f.grow = v; this.saveSettings(); }, (v) => v + ' px'),
+      slider('Close gaps', f.gap, 0, 40, 1, (v) => { f.gap = v; this.saveSettings(); }, (v) => v ? 'up to ' + v + ' px' : 'Off'),
       h('p', { class: 'pm-note' }, 'Tap an area to fill it on the selected Drawing. For a gradient, press and drag from where the colour starts to where the end colour is.'));
     popover(anchor, box, 'below');
   }
@@ -2061,7 +2062,7 @@ export class Editor {
       { ...env, exporting: false, clipToCanvas: false, stroke: null });
     const img = ctx.getImageData(0, 0, w, hh);
     const f = this.settings.fill;
-    const m = floodMask(img, Math.floor(start.x - wr.x), Math.floor(start.y - wr.y), f.tolerance, f.grow);
+    const m = floodMask(img, Math.floor(start.x - wr.x), Math.floor(start.y - wr.y), f.tolerance, f.grow, f.gap);
     if (!m) { toast('Tap inside the working area to fill'); return; }
     const dragged = Math.hypot(end.x - start.x, end.y - start.y) * this.viewScale() > 12;
     const paint: FillPaint = f.mode === 'gradient'
