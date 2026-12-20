@@ -24,7 +24,7 @@ import { History } from '../engine/history';
 import { store, TileRecord } from '../store/db';
 import { h, toast, popover, prompt, dialog } from './dom';
 import { icon, icons, typeIcon } from './icons';
-import { colorMenu, pushRecent } from './colorMenu';
+import { colorMenu, pushRecent, hexToRgb, rgbToHex } from './colorMenu';
 import { slider, toggle } from './controls';
 
 type HandleKind = 'symCenter' | 'symAngle' | 'vp' | 'pt' | 'g0' | 'g1' | 'hc';
@@ -965,7 +965,8 @@ export class Editor {
     const penEdit = h('button', { class: 'tool-btn', title: 'Pen edit: size, opacity, smoothing', html: icons.penEdit, onclick: (e: Event) => this.penEditMenu(e.currentTarget as HTMLElement) });
     this.toolBtns.eraser = h('button', { class: 'tool-btn', title: 'Eraser (E) · tap again for size', html: icons.eraser, onclick: (e: Event) => this.toolClick('eraser', e.currentTarget as HTMLElement) });
     this.toolBtns.picker = h('button', { class: 'tool-btn', title: 'Colour picker (I)', html: icons.picker, onclick: () => this.setTool('picker') });
-    this.colorBtn = h('button', { class: 'color-btn', title: 'Colour', onclick: () => this.openColorMenu() });
+    this.colorBtn = h('button', { class: 'color-btn', title: 'Colour · tap for the colour menu, swipe sideways for saturation, up or down for lightness' });
+    this.colorSwipe(this.colorBtn);
     tools.append(this.toolBtns.pen, penEdit, this.toolBtns.eraser, this.toolBtns.picker, h('div', { class: 'tool-line' }), this.colorBtn, h('div', { class: 'tool-gap' }));
 
     // stage
@@ -1657,6 +1658,54 @@ export class Editor {
       h('p', { class: 'pm-note' }, 'Erases the selected Drawing.'),
     );
     popover(anchor, box, 'right');
+  }
+
+  /**
+   * Swipe on the colour circle: left/right changes saturation, up/down changes lightness (up = lighter),
+   * whichever way the finger or pen first goes. A tap without moving opens the colour menu.
+   */
+  private colorSwipe(btn: HTMLElement) {
+    btn.style.touchAction = 'none';
+    let d: { id: number; x: number; y: number; axis: '' | 'x' | 'y'; hsl: [number, number, number] } | null = null;
+    const readout = h('div', { class: 'color-swipe' });
+    btn.addEventListener('pointerdown', (e) => {
+      if (e.pointerType === 'mouse' && e.button !== 0) return;
+      d = { id: e.pointerId, x: e.clientX, y: e.clientY, axis: '', hsl: rgbToHsl(...hexToRgb(this.settings.color)) };
+      try { btn.setPointerCapture(e.pointerId); } catch { /* gone */ }
+      e.preventDefault();
+    });
+    btn.addEventListener('pointermove', (e) => {
+      if (!d || e.pointerId !== d.id) return;
+      const dx = e.clientX - d.x, dy = e.clientY - d.y;
+      if (!d.axis) {
+        if (Math.hypot(dx, dy) < 8) return;
+        d.axis = Math.abs(dx) > Math.abs(dy) ? 'x' : 'y';
+        // start from where the finger is now, so the colour doesn't jump
+        d.x = e.clientX; d.y = e.clientY;
+        btn.parentElement?.append(readout);
+        return;
+      }
+      const [hh, ss, ll] = d.hsl;
+      const k = 1 / 160; // a full change over 160 px
+      const ns = d.axis === 'x' ? Math.max(0, Math.min(1, ss + dx * k)) : ss;
+      const nl = d.axis === 'y' ? Math.max(0, Math.min(1, ll - dy * k)) : ll;
+      this.settings.color = rgbToHex(...hslToRgb(hh, ns, nl));
+      this.refreshTools();
+      const r = btn.getBoundingClientRect();
+      readout.textContent = d.axis === 'x' ? `Saturation ${Math.round(ns * 100)}%` : `Lightness ${Math.round(nl * 100)}%`;
+      readout.style.left = (r.right + 12) + 'px'; readout.style.top = (r.top + r.height / 2 - 14) + 'px';
+      readout.style.setProperty('--c', this.settings.color);
+    });
+    const end = (e: PointerEvent, cancel: boolean) => {
+      if (!d || e.pointerId !== d.id) return;
+      const swiped = !!d.axis;
+      d = null;
+      readout.remove();
+      if (swiped) { pushRecent(this.settings.color); this.saveSettings(); }
+      else if (!cancel) this.openColorMenu();
+    };
+    btn.addEventListener('pointerup', (e) => end(e, false));
+    btn.addEventListener('pointercancel', (e) => end(e, true));
   }
 
   private openColorMenu() {
@@ -3839,4 +3888,24 @@ async function fileToDataUrl(file: File, max: number): Promise<{ src: string; w:
   c.getContext('2d')!.drawImage(bmp, 0, 0, w, h);
   const png = /png|gif|webp|svg/.test(file.type);
   return { src: c.toDataURL(png ? 'image/png' : 'image/jpeg', 0.9), w, h };
+}
+
+function rgbToHsl(r: number, g: number, b: number): [number, number, number] {
+  r /= 255; g /= 255; b /= 255;
+  const mx = Math.max(r, g, b), mn = Math.min(r, g, b), l = (mx + mn) / 2;
+  if (mx === mn) return [0, 0, l];
+  const dd = mx - mn, sat = l > 0.5 ? dd / (2 - mx - mn) : dd / (mx + mn);
+  const hue = mx === r ? (g - b) / dd + (g < b ? 6 : 0) : mx === g ? (b - r) / dd + 2 : (r - g) / dd + 4;
+  return [hue / 6, sat, l];
+}
+
+function hslToRgb(hh: number, ss: number, ll: number): [number, number, number] {
+  if (ss === 0) return [ll * 255, ll * 255, ll * 255];
+  const q = ll < 0.5 ? ll * (1 + ss) : ll + ss - ll * ss, p = 2 * ll - q;
+  const f = (t: number) => {
+    t = (t + 1) % 1;
+    const v = t < 1 / 6 ? p + (q - p) * 6 * t : t < 1 / 2 ? q : t < 2 / 3 ? p + (q - p) * (2 / 3 - t) * 6 : p;
+    return Math.round(v * 255);
+  };
+  return [f(hh + 1 / 3), f(hh), f(hh - 1 / 3)];
 }

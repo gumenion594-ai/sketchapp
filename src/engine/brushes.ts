@@ -1,7 +1,7 @@
 // Brush engine. Every pen in the app, built-in or custom, is a BrushDef: a tip shape,
 // pressure response, paper grain and a paint mode. Every brush is deterministic: the same
 // points and pressures always give the same pixels (jitter comes from a seed taken from
-// the stroke's first point, and the paper grain is fixed in document space).
+// the stroke's first point, and so is where the paper grain sits for that stroke).
 
 import { TileLayer, TILE, Ctx2D } from './tiles';
 
@@ -430,6 +430,9 @@ export class Stroke {
   private touched = new Set<string>();
   private lastInput: Pt | null = null;
   private rand: (() => number) | null = null;
+  /** Where the paper grain sits for this stroke: shifted and turned per stroke (from its first point),
+   *  so going over a spot again fills the white specks in instead of hitting the same ones. */
+  private grainAt: DOMMatrix | null = null;
   private dir = 0;
   private carries: (Carry | null)[] = [];
   private rgb: [number, number, number];
@@ -550,6 +553,10 @@ export class Stroke {
 
   private moveTo(pt: Pt) {
     if (!this.rand) this.rand = rng(Math.round(pt.x * 73856093) ^ Math.round(pt.y * 19349663) ^ 0x2545f491);
+    if (!this.grainAt) {
+      const r = rng(Math.round(pt.x * 2654435761) ^ Math.round(pt.y * 40503) ^ 0x6a09e667);
+      this.grainAt = new DOMMatrix().translate(r() * GRAIN * 4, r() * GRAIN * 4).rotate(Math.floor(r() * 4) * 90);
+    }
     if (!this.last) {
       this.last = pt;
       this.dab(pt.x, pt.y, pt.p);
@@ -665,7 +672,7 @@ export class Stroke {
         const level = Math.min(1, 0.35 + d.grainPressure * 0.65 * this.curve(p) + (1 - d.grainPressure) * 0.3);
         const pat = g.createPattern(grainMask(level, d.grain), 'repeat')!;
         const s = d.grainScale || 1;
-        pat.setTransform(new DOMMatrix().translate(-x0, -y0).scale(s, s));
+        pat.setTransform(new DOMMatrix().translate(-x0, -y0).multiply(this.grainAt ?? new DOMMatrix()).scale(s, s));
         g.fillStyle = pat;
         g.fillRect(0, 0, w, hgt);
         ctx.drawImage(scratch!, 0, 0, w, hgt, x0, y0, w, hgt);
