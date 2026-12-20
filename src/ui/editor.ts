@@ -18,6 +18,7 @@ import { Stroke, PenSettings, BrushDef, BUILTIN_BRUSHES, ERASER, Pt, onTipLoaded
 import { brushEditor, allBrushes } from './brushEditor';
 import { floodMask, paintMask, FillPaint } from '../engine/fill';
 import { pointsPath, simplifyStroke, textBounds, EFFECTS, PATH_TYPES, setImageLoadedCallback } from '../engine/objects';
+import { splitVideo, setVideoReadyCallback, videoBlobs, setVideoBlob } from '../engine/video';
 import { Renderer, RenderEnv, workRect, renderExport, renderExportArea, sampleColor, renderFrame, cameraRect, findCamera } from '../engine/render';
 import { History } from '../engine/history';
 import { store, TileRecord } from '../store/db';
@@ -104,6 +105,7 @@ export class Editor {
   /** Imported sound files of this Animation. */
   bank = new AudioBank();
   private savedAudio = new Set<string>();
+  private savedVideo = new Set<string>();
   soundEditor: SoundEditor | null = null;
   private exportRenderer = new Renderer();
   /** Bumped whenever the picture may have changed (onion skin cache). */
@@ -184,6 +186,7 @@ export class Editor {
     }
     preloadTips(allBrushes());
     setImageLoadedCallback(() => this.requestRender());
+    setVideoReadyCallback(() => this.requestRender());
     this.stopTips = onTipLoaded(() => { this.requestRender(); this.refreshTools?.(); });
   }
   private stopTips: () => void;
@@ -216,6 +219,13 @@ export class Editor {
       // tiles are stored once by id; frames that share a tile point at the same id
       const byTid = new Map<string, TileCanvas>();
       await Promise.all(records.map(async (r) => {
+        if (r.key.startsWith('video:')) {
+          // pictures of imported videos: video:<id>:<n>
+          const [, vid, n] = r.key.split(':');
+          setVideoBlob(vid, +n, r.blob);
+          this.savedVideo.add(vid);
+          return;
+        }
         if (r.key.startsWith('audio:')) {
           // imported sound files
           const aid = r.key.slice(6);
@@ -270,8 +280,43 @@ export class Editor {
       stroke: this.stroke ? { objId: this.stroke.objId, stroke: this.stroke.stroke }
         : this.pointsDraft ? { objId: this.pointsDraft.objId, stroke: this.pointsDraft.stroke } : null,
       floating: this.floating ? { objId: this.floating.objId, canvas: this.floating.canvas, x: this.floating.x + this.floating.dx, y: this.floating.y + this.floating.dy } : null,
+      videoAt: (o) => this.videoIndex(o, this.shownFrame()),
     };
   }
+
+  /** How many animation frames a Video lasts at the current speed. */
+  videoLength(o: Obj): number {
+    const p = o.props ?? {};
+    return Math.max(1, Math.floor((p.duration as number ?? 0) * this.fps + 1e-6));
+  }
+
+  /**
+   * Which picture of a Video frame i shows (-1 = none): the frame it starts on shows the start of the film,
+   * later frames show it running in real time. With a lower Video fps a picture is held for several frames.
+   */
+  videoIndex(o: Obj, i: number): number {
+    const p = o.props ?? {};
+    let s = this.frames.findIndex((f) => f.id === p.start);
+    if (s < 0) s = this.frames.findIndex((f, k) => findObj(k === this.cur ? this.root : f.root, o.id));
+    const n = i - s;
+    if (s < 0 || n < 0 || n >= this.videoLength(o)) return -1;
+    let t = n / this.fps;
+    const vf = p.vfps as number | undefined;
+    if (vf && vf < this.fps) t = Math.floor(t * vf + 1e-6) / vf;
+    return Math.min((p.pictures as number) - 1, Math.floor(t * (p.splitFps as number) + 1e-6));
+  }
+
+  /** A new frame at index i doesn't keep Videos that have ended by then. */
+  private dropEndedVideos(root: Obj, i: number) {
+    walk(root, (o) => {
+      o.children = o.children.filter((c) => {
+        if (c.type !== 'video') return true;
+        const s = this.frames.findIndex((f) => f.id === c.props?.start);
+        return s < 0 || i - s < this.videoLength(c);
+      });
+    });
+  }
+
 
   private envNoStroke() {
     const e = this.env();
@@ -345,6 +390,7 @@ export class Editor {
     walk(this.root, (o, par) => {
       if (o.type === 'scene' || o.type === 'default') { if (par !== this.root) bad = 'Scenes and Defaults stay right under the Canvas'; }
       if (o.type === 'sound' && (!par || (par.type !== 'scene' && par.type !== 'default'))) bad = 'A Sound can only be inside the Scene or a Default';
+      if (o.type === 'video' && (!par || (par.type !== 'scene' && par.type !== 'default'))) bad = 'A Video can only be inside the Scene or a Default';
       if (o.type === 'transition') { trs++; if (par?.type !== 'scene') bad = 'A Transition goes right inside the Scene'; }
       if (o.type === 'camera') { cams++; if (!par || (par.type !== 'scene' && par.type !== 'default')) bad = 'The Camera can only be inside the Scene or a Default'; }
     });
@@ -361,9 +407,10 @@ export class Editor {
     const bmap = byId(before);
     const sounds: Obj[] = [];
     walk(this.root, (o) => {
-      if (o.type !== 'sound') return;
+      if (o.type !== 'sound' && o.type !== 'video') return;
       const b = bmap.get(o.id);
-      if (b && (JSON.stringify(b.props) !== JSON.stringify(o.props) || b.name !== o.name || b.visible !== o.visible)) sounds.push(o);
+      const look = (x: Obj) => JSON.stringify([x.props, x.name, x.visible, x.type === 'video' ? [x.opacity, x.blend, x.x, x.y, x.locked] : 0]);
+      if (b && look(b) !== look(o)) sounds.push(o);
     });
     const sc = sceneOf(this.root), sb = sceneOf(before);
     const tr = sc?.children.find((c) => c.type === 'transition') ?? null;
@@ -377,7 +424,11 @@ export class Editor {
       let hit = false;
       for (const so of sounds) {
         const o = findObj(f.root, so.id);
-        if (o) { o.props = structuredClone(so.props); o.name = so.name; o.visible = so.visible; hit = true; }
+        if (o) {
+          o.props = structuredClone(so.props); o.name = so.name; o.visible = so.visible; hit = true;
+          // a Video is one film: every instance looks the same and sits in the same place
+          if (so.type === 'video') { o.opacity = so.opacity; o.blend = so.blend; o.x = so.x; o.y = so.y; o.locked = so.locked; }
+        }
       }
       const fsc = sceneOf(f.root);
       if (trChanged && fsc && fsc.id === sc?.id) {
@@ -407,7 +458,7 @@ export class Editor {
     const edits: [string, string[]][] = [];
     walk(this.root, (o) => {
       const b = bmap.get(o.id);
-      if (!b || o.type === 'canvas' || o.type === 'scene' || o.type === 'default' || o.type === 'sound' || o.type === 'transition') return;
+      if (!b || o.type === 'canvas' || o.type === 'scene' || o.type === 'default' || o.type === 'sound' || o.type === 'transition' || o.type === 'video') return;
       const paths = changedPaths(b, o);
       if (!paths.length) return;
       o.kf = [...new Set([...(o.kf ?? []), ...paths])];
@@ -492,7 +543,39 @@ export class Editor {
     this.syncCur();
     const last = this.frames[this.frames.length - 1];
     const root = copyForNewFrame(last.root, null);
+    this.dropEndedVideos(root, this.frames.length);
     this.insertFrame(this.frameFrom(root, last), this.frames.length, 'New frame');
+  }
+
+  /** Replaces this frame with a copy of everything on the frame before it (its drawings too). One undo step. */
+  copyPrevFrame() {
+    if (this.playing) this.stopPlay();
+    const i = this.cur;
+    if (i <= 0) { toast('This is the first frame: there is no frame before it'); return; }
+    this.syncCur();
+    const f = this.frames[i], prev = this.frames[i - 1];
+    if (sceneOf(prev.root)?.id !== sceneOf(f.root)?.id) { toast('The frame before is in another scene'); return; }
+    const oldRoot = f.root, oldLayers = f.layers;
+    const root = copyForNewFrame(prev.root, null);
+    // sounds and videos on this frame stay on it
+    walk(oldRoot, (o) => {
+      o.children.forEach((c, k) => {
+        if ((c.type !== 'sound' && c.type !== 'video') || findObj(root, c.id)) return;
+        const host = findObj(root, o.id) ?? sceneOf(root)!;
+        if (c.type === 'video' && k === 0) host.children.unshift(cloneObj(c)); else host.children.push(cloneObj(c));
+      });
+    });
+    this.dropEndedVideos(root, i);
+    const layers = this.frameFrom(root, prev).layers;
+    const apply = (r: Obj, l: Map<string, TileLayer>) => {
+      this.flushDirty();
+      f.root = r; f.layers = l;
+      this.cur = -1; this.goFrame(i);
+      this.frameBox?.invalidate([f.id]);
+      this.markDirty();
+    };
+    apply(root, layers);
+    this.rawPush({ label: 'Copy previous frame', undo: () => apply(oldRoot, oldLayers), redo: () => apply(root, layers) });
   }
 
   /** Books: a new blank page right after this one (it does not copy the page). */
@@ -751,6 +834,55 @@ export class Editor {
     });
     this.markDirty();
     toast(`Added “${o.name}” at frame ${at + 1}`);
+  }
+
+  /** Import a video as a reference: split into one picture per frame, starting on frame `at`. */
+  async importVideo(at = this.cur, host?: Obj) {
+    const file = await new Promise<File | null>((resolve) => {
+      const inp = document.createElement('input');
+      inp.type = 'file'; inp.accept = 'video/*,.mp4,.webm,.mov,.m4v,.mkv';
+      inp.onchange = () => resolve(inp.files?.[0] ?? null);
+      inp.click();
+    });
+    if (!file) return;
+    let stop = false;
+    const msg = h('p', {}, 'Reading the video…');
+    const bar = h('div', { class: 'vi-bar' }, h('div', { class: 'vi-fill' }));
+    const back = h('div', { class: 'dialog-back' }, h('div', { class: 'dialog' },
+      h('h3', {}, 'Adding video'), msg, bar,
+      h('div', { class: 'dialog-btns' }, h('button', { class: 'btn', onclick: () => { stop = true; } }, 'Cancel'))));
+    document.body.append(back);
+    let res: Awaited<ReturnType<typeof splitVideo>>;
+    try {
+      res = await splitVideo(file, this.fps, 960, (d, t) => {
+        msg.textContent = `Splitting into frames: ${d} of ${t}`;
+        (bar.firstElementChild as HTMLElement).style.width = (100 * d / t) + '%';
+      }, () => stop);
+    } catch (err) { back.remove(); toast((err as Error).message); return; }
+    back.remove();
+    if (stop || !res.frames.length) { toast('Video not added'); return; }
+    const vid = uid();
+    res.frames.forEach((b, n) => setVideoBlob(vid, n, b));
+    const W = this.meta.width, H = this.meta.height, { w: vw, h: vh } = res.info;
+    const sc = Math.min(W / vw, H / vh);
+    const proto = makeObj('video', file.name.replace(/\.[^.]+$/, '').slice(0, 40) || 'Video', { reference: true });
+    proto.x = Math.round((W - vw * sc) / 2); proto.y = Math.round((H - vh * sc) / 2);
+    proto.props = { video: vid, pictures: res.frames.length, splitFps: this.fps, duration: res.info.duration, vfps: this.fps, vw, vh, w: Math.round(vw * sc), file: file.name, start: this.frames[at].id };
+    this.goFrame(at);
+    const hostId = host?.id;
+    this.changeFrames('Add video', () => {
+      // an instance on every frame the film covers that exists already; later frames get theirs when made
+      for (let i = at; i < this.frames.length && i - at < res.frames.length; i++) {
+        // only the frames that exist: the film stops at the last one (New frame carries it on)
+        const r = this.frames[i].root;
+        const h0 = (hostId && findObj(r, hostId)) || sceneOf(r);
+        if (h0) h0.children.unshift(cloneObj(proto)); // under the drawings, to trace over
+      }
+      this.selectedId = proto.id;
+    });
+    this.markDirty();
+    const shown = Math.min(res.frames.length, this.frames.length - at);
+    toast(`Added “${proto.name}” on frames ${at + 1}–${at + shown}` + (shown < res.frames.length ? `. It’s ${res.frames.length} frames long: New frame carries it on` : ''));
   }
 
   selectObject(id: string) {
@@ -2177,7 +2309,7 @@ export class Editor {
   }
 
   private pickColor(x: number, y: number) {
-    const c = sampleColor(this.root, this.envNoStroke(), x, y);
+    const c = sampleColor(this.root, { ...this.envNoStroke(), videoAt: (o: Obj) => this.videoIndex(o, this.cur) }, x, y);
     if (!c) { toast('Nothing there'); return; }
     this.settings.color = c;
     pushRecent(c);
@@ -2225,7 +2357,7 @@ export class Editor {
   /** Topmost visible Drawing with paint at a document point. */
   hitTest(x: number, y: number): Obj | null {
     const order: Obj[] = [];
-    walk(this.root, (o) => { if (['drawing', 'text', 'image', 'shape', 'cutout', 'line'].includes(o.type) && o.visible) order.push(o); });
+    walk(this.root, (o) => { if (['drawing', 'text', 'image', 'shape', 'cutout', 'line', 'video'].includes(o.type) && o.visible) order.push(o); });
     const probe = new OffscreenCanvas(1, 1).getContext('2d')!;
     for (let i = order.length - 1; i >= 0; i--) {
       const o = order[i];
@@ -2417,6 +2549,7 @@ export class Editor {
     }
     if (o.type === 'text' && p.text) { const b = textBounds(p); return { x0: b.x + o.x, y0: b.y + o.y, x1: b.x + b.w + o.x, y1: b.y + b.h + o.y }; }
     if (o.type === 'image' && p.src) return { x0: o.x, y0: o.y, x1: o.x + (p.w || 0), y1: o.y + (p.h || 0) };
+    if (o.type === 'video' && p.w) return { x0: o.x, y0: o.y, x1: o.x + p.w, y1: o.y + p.w * (p.vh || 1) / (p.vw || 1) };
     return null;
   }
 
@@ -2525,6 +2658,12 @@ export class Editor {
       const s = this.selected;
       const host = s.type === 'default' ? s : this.root.children.find((c) => c.type === 'default' && this.isInside(s, c));
       await this.importSound(this.cur, host);
+      return;
+    }
+    if (type === 'video') {
+      const s = this.selected;
+      const host = s.type === 'default' ? s : this.root.children.find((c) => c.type === 'default' && this.isInside(s, c));
+      await this.importVideo(this.cur, host);
       return;
     }
     if (type === 'transition') {
@@ -2743,7 +2882,7 @@ export class Editor {
       ['Fills', [['color', 'Color'], ['gradient', 'Gradient'], ['pattern', 'Pattern'], ['noise', 'Noise'], ['hatching', 'Hatching'], ['fractal', 'Fractal']]],
       ['Changes', [['effect', 'Effect']]],
     ];
-    if (this.anim) groups.push(['Animation', [['default', 'Default'], ['camera', 'Camera'], ['sound', 'Sound'], ['transition', 'Transition']]]);
+    if (this.anim) groups.push(['Animation', [['default', 'Default'], ['camera', 'Camera'], ['sound', 'Sound'], ['video', 'Video'], ['transition', 'Transition']]]);
     const canInside = sel.type !== 'canvas' && sel.type !== 'group' && canHaveChildren(sel);
     let inside = sel.type === 'canvas' || sel.type === 'group';
     const where = h('div', { class: 'seg add-where' });
@@ -2907,7 +3046,8 @@ export class Editor {
     lockLine.firstElementChild!.prepend(h('span', { class: 'lock-ic' + (o.locked ? ' on' : ''), html: o.locked ? icons.lock : icons.unlock }));
     box.append(
       toggle('Visible', o.visible, (v) => this.change(v ? 'Show' : 'Hide', () => { o.visible = v; })),
-      toggle('Reference (not exported)', o.reference, (v) => this.change('Reference', () => { o.reference = v; })),
+      o.type === 'video' ? h('p', { class: 'pm-note' }, 'A Video is always a Reference: shown while you draw, left out of exports.')
+        : toggle('Reference (not exported)', o.reference, (v) => this.change('Reference', () => { o.reference = v; })),
       toggle('Cannot be hidden by parent', o.ignoreParentHide, (v) => this.change('Cannot be hidden by parent', () => { o.ignoreParentHide = v; })),
       lockLine,
     );
@@ -3123,6 +3263,22 @@ export class Editor {
         chk('Solo', 'solo');
         btn('Open Sound editor', () => this.openSoundEditor());
         box.append(h('p', { class: 'pm-note' }, `${P.file ?? 'Sound'} · ${d.toFixed(1)} s. It starts on the frame it is in; the eye mutes it.`));
+        break;
+      }
+      case 'video': {
+        const n = this.videoLength(o);
+        const s = this.frames.findIndex((f) => f.id === P.start);
+        num('Video fps', 'vfps', this.fps, 1, Math.max(this.fps, P.splitFps ?? this.fps), 1, (v) => v >= this.fps ? v + ' fps (every frame)' : v + ' fps');
+        num('Size', 'w', P.vw ?? 640, 16, Math.max(4096, this.meta.width * 3), 1, (v) => Math.round(v) + ' px wide');
+        btn('Fit to the canvas', () => {
+          const W = this.meta.width, H = this.meta.height, sc = Math.min(W / P.vw, H / P.vh);
+          this.change('Fit video', () => { P.w = Math.round(P.vw * sc); o.x = Math.round((W - P.vw * sc) / 2); o.y = Math.round((H - P.vh * sc) / 2); });
+        });
+        if (s >= 0) btn('Go to its first frame', () => this.goFrame(s));
+        const end = Math.min(this.frames.length, s + n);
+        box.append(h('p', { class: 'pm-note' }, `${P.file ?? 'Video'} · ${(P.duration ?? 0).toFixed(1)} s = ${n} frames at ${this.fps} fps` +
+          (s >= 0 ? `. Plays on frames ${s + 1}–${end}` + (s + n > this.frames.length ? `, then stops (it needs ${s + n - this.frames.length} more frames to finish)` : '') : '') +
+          '. Video fps below the animation’s holds each picture for a few frames, like animating on twos. Every frame of it is linked: opacity, blend, position, size and fps change on all of them.'));
         break;
       }
       case 'transition': {
@@ -3553,6 +3709,16 @@ export class Editor {
       const put: TileRecord[] = [];
       const audio = new Set<string>();
       for (const f of this.frames) walk(f.root, (o) => { if (o.type === 'sound' && o.props?.audio) audio.add(o.props.audio as string); });
+      const videos = new Set<string>();
+      for (const f of this.frames) walk(f.root, (o) => { if (o.type === 'video' && o.props?.video) videos.add(o.props.video as string); });
+      for (const vid of videos) {
+        const list = videoBlobs(vid) ?? [];
+        list.forEach((blob, n) => {
+          const key = `video:${vid}:${n}`;
+          live.add(key);
+          if (!this.savedVideo.has(vid)) put.push({ id: `${this.meta.id}/${key}`, doc: this.meta.id, obj: '~video', key, blob });
+        });
+      }
       for (const aid of audio) {
         live.add('audio:' + aid);
         const blob = this.bank.blobs.get(aid);
@@ -3575,6 +3741,7 @@ export class Editor {
       const data: DocData = { id: this.meta.id, root: frames[0].root, workMargin: this.margin, frames, fps: this.fps, current: this.cur, onion: this.onion };
       await store.saveDoc(this.meta, data, put, del);
       this.savedAudio = audio;
+      this.savedVideo = videos;
     })();
     try { await this.saving; } catch (err) {
       console.error(err);

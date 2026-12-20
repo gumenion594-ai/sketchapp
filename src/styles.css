@@ -494,3 +494,7 @@ button.nd-type { color: inherit; }
 .editor.movie.full .topbar, .editor.movie.full .mv-timeline, .editor.movie.full .mv-side, .editor.movie.full .mv-controls { display: none; }
 .editor.movie.full .mv-player { padding: 0; background: #000; }
 .editor.movie.full .mv-exitfull { display: block; }
+
+/* Video import progress */
+.vi-bar { height: 6px; border-radius: 3px; background: rgba(255,255,255,.12); overflow: hidden; margin: 8px 0 14px; }
+.vi-fill { height: 100%; width: 0; background: var(--accent, #4a8cff); transition: width .1s; }

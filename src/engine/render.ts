@@ -7,6 +7,7 @@
 import { Obj } from '../model/types';
 import { TileLayer, TILE, parseKey } from './tiles';
 import type { Stroke } from './brushes';
+import { videoFrame } from './video';
 import { drawLook, drawMask, applyEffect, FILL_TYPES, followsShape, drawShapeRings } from './objects';
 
 type AnyCtx = CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D;
@@ -26,6 +27,8 @@ export interface RenderEnv {
   stroke?: { objId: string; stroke: Stroke } | null;
   /** Lasso: pixels lifted out of a Drawing, shown at an offset until dropped. */
   floating?: { objId: string; canvas: OffscreenCanvas; x: number; y: number } | null;
+  /** Video objects: which of the video's pictures this frame shows (-1 = none). */
+  videoAt?: (o: Obj) => number;
 }
 
 export function workRect(env: Pick<RenderEnv, 'docW' | 'docH' | 'margin' | 'marginY'>) {
@@ -180,6 +183,15 @@ class Pass {
       // inside other objects it fills them (clipped by them).
       if (this.rootLevel.has(o.id)) ctx.fillRect(0, 0, this.env.docW, this.env.docH);
       else { const r = workRect(this.env); ctx.fillRect(r.x - 4, r.y - 4, r.w + 8, r.h + 8); }
+    } else if (o.type === 'video') {
+      const p = (o.props ?? {}) as Record<string, any>;
+      const n = this.env.videoAt ? this.env.videoAt(o) : -1;
+      const bmp = p.video ? videoFrame(p.video, n) : null;
+      if (bmp) {
+        ctx.setTransform(this.m.translate(o.x, o.y));
+        const w = p.w || bmp.width;
+        ctx.drawImage(bmp, 0, 0, w, w * (p.vh || bmp.height) / (p.vw || bmp.width));
+      }
     } else if (o.type !== 'drawing') {
       ctx.setTransform(this.m.translate(o.x, o.y));
       const ar = this.area(o);

@@ -109,6 +109,7 @@ export const typeSymbols: Record<string, string> = {
   transition: P('<rect x="3" y="4" width="12" height="10" rx="1.5"/><rect x="9" y="10" width="12" height="10" rx="1.5"/>'),
   fractal: P('<path d="M12 12a1.5 1.5 0 1 1 1.5 1.5A3.5 3.5 0 1 1 17 10a6 6 0 1 1-6-6 8.5 8.5 0 1 1-8.5 8.5"/><circle cx="18" cy="17.5" r="1" fill="currentColor"/><circle cx="5.5" cy="6" r=".8" fill="currentColor"/>'),
   sound: P('<path d="M4 9.5h3.5L12 5.5v13l-4.5-4H4z"/><path d="M15.5 9a4 4 0 0 1 0 6M18 6.5a7.5 7.5 0 0 1 0 11"/>'),
+  video: P('<rect x="4" y="3" width="16" height="18" rx="1.5"/><path d="M8 3v18M16 3v18M4 7.5h4M4 12h4M4 16.5h4M16 7.5h4M16 12h4M16 16.5h4"/>'),
   scene: P('<rect x="3" y="5" width="18" height="14" rx="1.5"/><path d="M3 9h18"/>'),
   default: P('<rect x="3" y="5" width="18" height="14" rx="1.5" stroke-dasharray="3 2"/>'),
 };
