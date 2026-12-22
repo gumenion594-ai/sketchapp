@@ -4,6 +4,7 @@
 // the stroke's first point, and so is where the paper grain sits for that stroke).
 
 import { TileLayer, TILE, Ctx2D } from './tiles';
+import { cleanCurve } from './cleanCurve';
 
 export type TipShape = 'round' | 'square' | 'chalk' | 'bristle' | 'image';
 /** paint: normal paint into a stroke buffer. smudge: drags pixels already there.
@@ -447,7 +448,7 @@ export class Stroke {
   private dir = 0;
   private carries: (Carry | null)[] = [];
   private rgb: [number, number, number];
-  /** Raw input points, used to straighten the stroke afterwards. */
+  /** Raw input points, used to straighten or clean the stroke afterwards. */
   raw: Pt[] = [];
   /** Symmetry: extra copies of every dab, as transforms in the target's coordinates. */
   mirrors: DOMMatrix[] = [];
@@ -560,6 +561,13 @@ export class Stroke {
     }
     this.replay(line);
     return true;
+  }
+
+  /** Replaces the stroke with a clean, smooth curve that follows it (see cleanCurve.ts). */
+  clean(amount: number, keepCorners: boolean) {
+    if (this.direct || this.raw.length < 4) return;
+    const pts = cleanCurve(this.raw, amount, keepCorners);
+    if (pts !== this.raw) this.replay(pts);
   }
 
   private moveTo(pt: Pt) {

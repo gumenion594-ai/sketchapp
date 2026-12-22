@@ -42,6 +42,8 @@ interface Settings {
   shape: ShapeKind;
   pointsSmooth: number; // 0..1, how smooth draw-by-points curves are
   straighten: { on: boolean; snapAngle: boolean; leaveCurves: boolean; taper: boolean };
+  /** Clean curves: amount 0..1. */
+  clean: { on: boolean; amount: number; keepCorners: boolean };
   fill: { mode: 'color' | 'gradient'; color2: string; tolerance: number; grow: number; gap: number };
   symmetry: { mode: 'off' | 'line' | 'radial'; angle: number; count: number };
   perspective: { mode: 0 | 1 | 2 | 3 };
@@ -62,6 +64,7 @@ function loadSettings(): Settings {
     tool: 'pen', pen: 'pen', pens, eraser: { ...ERASER.defaults }, color: '#1d1d1f',
     shape: 'circle', pointsSmooth: 0.5,
     straighten: { on: false, snapAngle: true, leaveCurves: false, taper: false },
+    clean: { on: false, amount: 0.4, keepCorners: true },
     fill: { mode: 'color', color2: '#ffffff', tolerance: 24, grow: 1, gap: 8 },
     symmetry: { mode: 'off', angle: 90, count: 6 },
     perspective: { mode: 0 },
@@ -71,7 +74,7 @@ function loadSettings(): Settings {
     const s = JSON.parse(localStorage.getItem(SETTINGS_KEY) || 'null');
     if (s) return {
       ...def, ...s, pens: { ...pens, ...(s.pens || {}) },
-      straighten: { ...def.straighten, ...(s.straighten || {}) }, fill: { ...def.fill, ...(s.fill || {}) },
+      straighten: { ...def.straighten, ...(s.straighten || {}) }, clean: { ...def.clean, ...(s.clean || {}) }, fill: { ...def.fill, ...(s.fill || {}) },
       symmetry: { ...def.symmetry, ...(s.symmetry || {}) }, perspective: { ...def.perspective, ...(s.perspective || {}) },
       tints: { ...(s.tints || {}) },
       tool: ['move', 'lasso', 'picker'].includes(s.tool) ? 'pen' : (s.tool || 'pen'),
@@ -1544,7 +1547,8 @@ export class Editor {
     for (const [k, b] of Object.entries(this.toolBtns)) if (k !== 'objectView') b.classList.toggle('active', k === t);
     this.toolBtns.pen.innerHTML = (icons as Record<string, string>)[this.brush().icon] ?? icons.brush;
     const caret = '<svg class="caret" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round"><path d="M6 9l6 6 6-6"/></svg>';
-    this.shapeBtn.innerHTML = icons[this.settings.shape] + caret + (this.settings.straighten.on ? '<span class="tb-dot" title="Straighten every stroke is on"></span>' : '');
+    this.shapeBtn.innerHTML = icons[this.settings.shape] + caret + (this.settings.straighten.on || this.settings.clean.on
+      ? `<span class="tb-dot" title="${[this.settings.straighten.on && 'Straighten every stroke', this.settings.clean.on && 'Clean curves'].filter(Boolean).join(' and ')} on"></span>` : '');
     this.symBtn.classList.toggle('on', this.settings.symmetry.mode !== 'off');
     this.symBtn.innerHTML = this.settings.symmetry.mode === 'radial' ? icons.radial : icons.symmetry;
     this.perBtn.classList.toggle('on', this.settings.perspective.mode !== 0);
@@ -1630,7 +1634,8 @@ export class Editor {
   private shapeMenu(anchor: HTMLElement) {
     const items: [ShapeKind, string][] = [['circle', 'Circle'], ['ellipse', 'Ellipse'], ['square', 'Square'], ['line', 'Straight line'], ['points', 'Draw by points']];
     let close = () => {};
-    const st = this.settings.straighten;
+    const st = this.settings.straighten, cl = this.settings.clean;
+    const reopen = () => { close(); this.shapeMenu(anchor); };
     const box = h('div', { class: 'shape-menu' }, h('div', { class: 'menu-head' }, 'Shapes'));
     for (const [k, label] of items) {
       box.append(h('button', {
@@ -1645,8 +1650,19 @@ export class Editor {
         box.append(h('div', { class: 'sub-toggle' }, toggle('Straighten every stroke', st.on, (v) => {
           st.on = v; this.saveSettings(); this.refreshTools(); opts.classList.toggle('collapsed', !v);
           if (v && this.settings.tool !== 'pen') this.setTool('pen');
+          if (v && cl.on) { st.leaveCurves = true; this.saveSettings(); reopen(); toast('Straight strokes become lines, curved ones become clean curves'); return; }
           toast(v ? 'Every pen stroke becomes a straight line' : 'Straighten off');
         })), opts);
+        const cOpts = h('div', { class: 'sub-opts' + (cl.on ? '' : ' collapsed') },
+          slider('Cleanup', Math.round(cl.amount * 100), 0, 100, 1, (v) => { cl.amount = v / 100; this.saveSettings(); }, (v) => v + '%'),
+          toggle('Keep corners', cl.keepCorners, (v) => { cl.keepCorners = v; this.saveSettings(); }));
+        box.append(h('div', { class: 'sub-toggle' }, toggle('Clean curves', cl.on, (v) => {
+          cl.on = v; this.saveSettings(); this.refreshTools(); cOpts.classList.toggle('collapsed', !v);
+          if (v && this.settings.tool !== 'pen') this.setTool('pen');
+          // both on: straight strokes are straightened, the rest cleaned
+          if (v && st.on) { st.leaveCurves = true; this.saveSettings(); reopen(); toast('Straight strokes become lines, curved ones become clean curves'); return; }
+          toast(v ? 'Every pen stroke becomes a clean curve' : 'Clean curves off');
+        })), cOpts);
       }
       if (k === 'points') {
         box.append(h('div', { class: 'sub-opts' }, slider('Curve smoothness', Math.round(this.settings.pointsSmooth * 100), 0, 100, 1,
@@ -2087,13 +2103,15 @@ export class Editor {
       return;
     }
     st.stroke.finish();
+    let straightened = false;
     if (!wasShape && !st.stroke.erase && this.settings.straighten.on) {
       const sv = this.settings.straighten;
-      st.stroke.straighten({
+      straightened = st.stroke.straighten({
         snapAngle: sv.snapAngle, leaveCurves: sv.leaveCurves, curveLimit: 0.08, taper: sv.taper,
         snapTo: this.settings.perspective.mode ? (a, b) => this.snapToVanishing(a, b, o) : undefined,
       });
     }
+    if (!wasShape && !straightened && this.settings.clean.on) st.stroke.clean(this.settings.clean.amount, this.settings.clean.keepCorners);
     this.clipToShapes(o, st.stroke);
     st.stroke.commit();
     this.pushTileStep(st.objId, st.before, wasShape ? 'Shape' : st.stroke.erase ? 'Erase' : 'Stroke');
