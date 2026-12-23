@@ -437,10 +437,12 @@ export class Stroke {
   /** Area painted since the last takeDirty() (in the target's coordinates), so the screen can redraw only that. */
   private dirtyBox: { x0: number; y0: number; x1: number; y1: number } | null = null;
 
+  /** Everything painted since the stroke began, also what was replaced later (straightened, cleaned, reshaped). */
+  readonly area = { x0: Infinity, y0: Infinity, x1: -Infinity, y1: -Infinity };
+
   private mark(x0: number, y0: number, x1: number, y1: number) {
-    const d = this.dirtyBox;
-    if (!d) this.dirtyBox = { x0, y0, x1, y1 };
-    else { d.x0 = Math.min(d.x0, x0); d.y0 = Math.min(d.y0, y0); d.x1 = Math.max(d.x1, x1); d.y1 = Math.max(d.y1, y1); }
+    if (!this.dirtyBox) this.dirtyBox = { x0, y0, x1, y1 };
+    for (const d of [this.dirtyBox, this.area]) { d.x0 = Math.min(d.x0, x0); d.y0 = Math.min(d.y0, y0); d.x1 = Math.max(d.x1, x1); d.y1 = Math.max(d.y1, y1); }
   }
 
   /** What was painted since the last call (null = nothing), and forgets it. */
@@ -637,7 +639,8 @@ export class Stroke {
     // tip size: the longer side of the tip equals the diameter
     const hw = aspect >= 1 ? r : r * aspect, hh = aspect >= 1 ? r / aspect : r;
     const rx = hw, ry = hh * d.roundness;
-    const ext = Math.hypot(rx, ry) + 2;
+    // a round tip reaches as far as its longer side whichever way it turns; others can stick out at the corners
+    const ext = (d.tip === 'round' ? Math.max(rx, ry) : Math.hypot(rx, ry)) + 2;
     this.mark(x - ext, y - ext, x + ext, y + ext);
 
     if (d.mode === 'erase') {
@@ -676,29 +679,27 @@ export class Stroke {
       alpha = 1 - Math.pow(1 - Math.min(0.999, alpha), 1 / overlaps);
     }
     const grain = d.grain > 0;
-    this.buffer.forRect(x - ext, y - ext, x + ext, y + ext, true, (ctx, tx, ty) => {
+    const x0 = Math.floor(x - ext), y0 = Math.floor(y - ext), w = Math.ceil(ext * 2) + 2;
+    if (grain) {
+      // dab into a scratch canvas and cut it with the paper grain (once, however many tiles it touches)
+      const g = scratchCtx(w, w);
+      g.translate(-x0, -y0);
+      this.drawTip(g, tintedTip(d, color), x, y, rx, ry, ang);
+      g.setTransform(1, 0, 0, 1, 0, 0);
+      g.globalCompositeOperation = 'destination-in';
+      const level = Math.min(1, 0.35 + d.grainPressure * 0.65 * this.curve(p) + (1 - d.grainPressure) * 0.3);
+      const pat = g.createPattern(grainMask(level, d.grain), 'repeat')!;
+      const s = d.grainScale || 1;
+      pat.setTransform(new DOMMatrix().translate(-x0, -y0).multiply(this.grainAt ?? new DOMMatrix()).scale(s, s));
+      g.fillStyle = pat;
+      g.fillRect(0, 0, w, w);
+    }
+    const tip = grain ? null : d.mode === 'shade' || d.mode === 'light' ? tintedTipFresh(mask, color) : tintedTip(d, color);
+    this.buffer.forRect(x - ext, y - ext, x + ext, y + ext, true, (ctx) => {
       ctx.globalAlpha = Math.min(1, alpha);
-      if (!grain) {
-        this.drawTip(ctx, d.mode === 'shade' || d.mode === 'light' ? tintedTipFresh(mask, color) : tintedTip(d, color), x, y, rx, ry, ang);
-      } else {
-        // dab into a scratch canvas, cut it with the paper grain, then add it to the buffer
-        const x0 = Math.floor(x - ext), y0 = Math.floor(y - ext);
-        const w = Math.ceil(ext * 2) + 2, hgt = w;
-        const g = scratchCtx(w, hgt);
-        g.translate(-x0, -y0);
-        this.drawTip(g, tintedTip(d, color), x, y, rx, ry, ang);
-        g.setTransform(1, 0, 0, 1, 0, 0);
-        g.globalCompositeOperation = 'destination-in';
-        const level = Math.min(1, 0.35 + d.grainPressure * 0.65 * this.curve(p) + (1 - d.grainPressure) * 0.3);
-        const pat = g.createPattern(grainMask(level, d.grain), 'repeat')!;
-        const s = d.grainScale || 1;
-        pat.setTransform(new DOMMatrix().translate(-x0, -y0).multiply(this.grainAt ?? new DOMMatrix()).scale(s, s));
-        g.fillStyle = pat;
-        g.fillRect(0, 0, w, hgt);
-        ctx.drawImage(scratch!, 0, 0, w, hgt, x0, y0, w, hgt);
-      }
+      if (tip) this.drawTip(ctx, tip, x, y, rx, ry, ang);
+      else ctx.drawImage(scratch!, 0, 0, w, w, x0, y0, w, w);
       ctx.globalAlpha = 1;
-      void tx; void ty;
     });
   }
 

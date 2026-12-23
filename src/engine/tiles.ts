@@ -25,6 +25,28 @@ export function copyTile(t: TileCanvas): TileCanvas {
   return c;
 }
 
+/** Undo copies that still match their tile: the picture after one step is the picture before the next. */
+const SNAPSHOTS = new WeakMap<TileCanvas, TileCanvas>();
+/** Undo copy of a tile that is about to change (reuses the last step's copy, never draw on it). */
+export function snapshotBefore(t: TileCanvas): TileCanvas {
+  const s = SNAPSHOTS.get(t);
+  if (!s) return copyTile(t);
+  SNAPSHOTS.delete(t);
+  return s;
+}
+/** A live tile made from an undo copy. */
+export function tileFromSnapshot(s: TileCanvas): TileCanvas {
+  const t = copyTile(s);
+  SNAPSHOTS.set(t, s);
+  return t;
+}
+/** Undo copy of a tile that has just changed. */
+export function snapshotAfter(t: TileCanvas): TileCanvas {
+  const s = copyTile(t);
+  SNAPSHOTS.set(t, s);
+  return s;
+}
+
 /** Tiles used by more than one frame. Writing to one makes a private copy first. */
 const SHARED = new WeakSet<TileCanvas>();
 /** Stored id of each tile (animations store each shared tile once). */

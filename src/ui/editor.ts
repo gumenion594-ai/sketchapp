@@ -13,11 +13,11 @@ import { sceneTransitionAt, composeAnimFrame } from '../engine/animFrames';
 import { SoundEditor } from './soundEditor';
 import { AudioBank, audioContext, soundClips, scheduleClips, renderMix, wavBlob, defaultSoundProps, Clip, SoundProps } from '../engine/audio';
 import { TRANSITIONS } from '../engine/transitions';
-import { TileLayer, TILE, copyTile, tileIsEmpty, parseKey, makeTile, TileCanvas, tileId, setTileId, markShared } from '../engine/tiles';
+import { TileLayer, TILE, snapshotBefore, snapshotAfter, tileFromSnapshot, tileIsEmpty, parseKey, makeTile, TileCanvas, tileId, setTileId, markShared } from '../engine/tiles';
 import { Stroke, PenSettings, BrushDef, BUILTIN_BRUSHES, ERASER, Pt, onTipLoaded, preloadTips } from '../engine/brushes';
 import { brushEditor, allBrushes } from './brushEditor';
 import { floodMask, paintMask, FillPaint } from '../engine/fill';
-import { pointsPath, simplifyStroke, textBounds, EFFECTS, PATH_TYPES, setImageLoadedCallback } from '../engine/objects';
+import { effectReach, pointsPath, simplifyStroke, textBounds, EFFECTS, PATH_TYPES, setImageLoadedCallback } from '../engine/objects';
 import { splitVideo, setVideoReadyCallback, videoBlobs, setVideoBlob } from '../engine/video';
 import { Renderer, RenderEnv, workRect, renderExport, renderExportArea, sampleColor, renderFrame, cameraRect, findCamera } from '../engine/render';
 import { History } from '../engine/history';
@@ -53,6 +53,10 @@ interface Settings {
 
 /** The working area reaches 70% of the canvas size past each edge. Fixed. */
 const WORK_MARGIN = 0.7;
+
+type Area = { x0: number; y0: number; x1: number; y1: number };
+/** Memory for frames kept during playback. */
+const PLAY_CACHE_BYTES = 200e6;
 
 const SETTINGS_KEY = 'sketchapp.toolSettings';
 const PERF: Record<string, unknown> | null = typeof localStorage !== 'undefined' && localStorage.getItem('sketchapp.perf')
@@ -688,7 +692,9 @@ export class Editor {
       if (np >= P.list.length) { P.startPos = 0; np = 0; this.startAudio(); }
       if (np !== P.pos) {
         P.pos = np;
+        this.playTick = true;
         this.requestRender();
+        this.playTick = false;
         this.frameBox?.refresh();
         this.soundEditor?.playhead();
       }
@@ -707,6 +713,7 @@ export class Editor {
     cancelAnimationFrame(p.timer);
     this.stopAudio();
     this.playing = null;
+    this.playCache.clear();
     this.el.classList.remove('playing');
     this.goFrame(p.list[p.pos]);
     this.requestRender();
@@ -929,6 +936,7 @@ export class Editor {
 
   markDirty() {
     this.treeVersion++;
+    if (this.anim) { const id = this.frames[this.cur].id; this.frameVersion.set(id, (this.frameVersion.get(id) ?? 0) + 1); }
     if (this.paged) this.frameBox?.invalidate([this.frames[this.cur].id]);
     this.docDirty = true;
     clearTimeout(this.saveTimer);
@@ -1107,8 +1115,15 @@ export class Editor {
   private partRenderer = new Renderer();
   private partCanvas: OffscreenCanvas | null = null;
 
+  /** Everything asked for since the last frame was only a move of the view (pan, zoom, turn). */
+  private viewOnly = true;
+  /** The last full picture, moved around while panning or zooming a heavy document. */
+  private snap: { m: DOMMatrix; w: number; h: number; ms: number; at: number } | null = null;
+  private settleTimer = 0;
+
   /** Redraw on the next frame. `area` (device pixels) limits it to that part when nothing else changed. */
-  requestRender(area?: { x0: number; y0: number; x1: number; y1: number }) {
+  requestRender(area?: Area, viewMove = false) {
+    if (!viewMove) { this.viewOnly = false; if (!this.playTick) this.playCache.clear(); }
     if (!area) this.fullRedraw = true;
     else if (!this.dirty) this.dirty = { ...area };
     else { const d = this.dirty; d.x0 = Math.min(d.x0, area.x0); d.y0 = Math.min(d.y0, area.y0); d.x1 = Math.max(d.x1, area.x1); d.y1 = Math.max(d.y1, area.y1); }
@@ -1117,38 +1132,60 @@ export class Editor {
       this.raf = 0;
       const t0 = performance.now();
       const part = this.fullRedraw ? null : this.dirty;
-      this.fullRedraw = false; this.dirty = null;
-      this.draw(part);
+      const quick = this.viewOnly && this.fullRedraw && this.canMoveSnap();
+      this.fullRedraw = false; this.dirty = null; this.viewOnly = true;
+      this.draw(part, quick);
       // timing for performance checks (only when the debug flag is set)
       if (PERF) (PERF.times as number[]).push(performance.now() - t0);
     });
   }
 
-  /**
-   * Screen area (device pixels) a stroke painted since the last frame, or undefined when the whole
-   * screen must be redrawn (effects that look at neighbouring pixels, onion skin, playback...).
-   */
-  private strokeDirty(o: Obj): { x0: number; y0: number; x1: number; y1: number } | undefined {
-    const b = this.stroke?.stroke.takeDirty();
-    if (!b) return undefined;
-    if (this.playing || this.exportView || this.objectViewId || this.solo || (this.anim && this.onion.on)) return undefined;
-    let effect = false;
-    walk(this.root, (x) => { if (x.type === 'effect' && x.visible) effect = true; });
-    if (effect) return undefined;
-    const m = new DOMMatrix().scale(devicePixelRatio || 1, devicePixelRatio || 1).multiply(this.view);
+  /** The view moved: redraw, and once it rests draw it sharp again (see `snap`). */
+  private viewMoved() { this.requestRender(undefined, true); }
+
+  /** While the view moves on a heavy document, the last picture can stand in for a new one. */
+  private canMoveSnap(): boolean {
+    const s = this.snap;
+    if (!s || s.ms < 8 || s.w !== this.stage.width || s.h !== this.stage.height || this.exportView || this.playing) return false;
+    const m = this.deviceView().multiply(s.m.inverse());
+    const k = Math.hypot(m.a, m.b);
+    // draw afresh now and then when it gets blurry or when empty edges come into view
+    const c = [[0, 0], [s.w, 0], [0, s.h], [s.w, s.h]].map(([x, y]) => new DOMPoint(x, y).matrixTransform(m.inverse()));
+    const covered = c.every((q) => q.x >= -1 && q.y >= -1 && q.x <= s.w + 1 && q.y <= s.h + 1);
+    return (covered && k < 2.5) || performance.now() - s.at < Math.max(250, s.ms * 5);
+  }
+
+  private deviceView() { const dpr = devicePixelRatio || 1; return new DOMMatrix().scale(dpr, dpr).multiply(this.view); }
+
+  /** Visible Effects make a change show further away: how far, in device pixels (Infinity = anywhere). */
+  private effectPad(): number {
+    let pad = 0;
+    const scale = Math.hypot(this.view.a, this.view.b) * (devicePixelRatio || 1);
+    walk(this.root, (x) => { if (x.type === 'effect' && x.visible) pad += effectReach(x, scale); });
+    return pad;
+  }
+
+  /** Screen area (device pixels) for a box in an object's coordinates; undefined = redraw everything. */
+  private areaOf(o: Obj, b: Area | null): Area | undefined {
+    if (!b || !(b.x1 >= b.x0) || this.playing || this.exportView) return undefined;
+    const pad = this.effectPad() + 3;
+    if (pad === Infinity) return undefined;
+    const m = this.deviceView();
     const pts = [[b.x0, b.y0], [b.x1, b.y0], [b.x0, b.y1], [b.x1, b.y1]].map(([x, y]) => new DOMPoint(x + o.x, y + o.y).matrixTransform(m));
     return {
-      x0: Math.floor(Math.min(...pts.map((q) => q.x))) - 3, y0: Math.floor(Math.min(...pts.map((q) => q.y))) - 3,
-      x1: Math.ceil(Math.max(...pts.map((q) => q.x))) + 3, y1: Math.ceil(Math.max(...pts.map((q) => q.y))) + 3,
+      x0: Math.floor(Math.min(...pts.map((q) => q.x))) - pad, y0: Math.floor(Math.min(...pts.map((q) => q.y))) - pad,
+      x1: Math.ceil(Math.max(...pts.map((q) => q.x))) + pad, y1: Math.ceil(Math.max(...pts.map((q) => q.y))) + pad,
     };
   }
 
-  private draw(part: { x0: number; y0: number; x1: number; y1: number } | null = null) {
+  private draw(part: Area | null = null, quick = false) {
     const ctx = this.stage.getContext('2d')!;
     const dpr = devicePixelRatio || 1;
     const w = this.stage.width, hh = this.stage.height;
     // only part of the screen changed (a stroke): clip everything to it and render just that piece
     let px = 0, py = 0, pw = 0, ph = 0;
+    // the ghosts changed too: they can show anywhere
+    if (part && this.onionShown() && this.onionPlan(this.deviceView(), w, hh)?.key !== this.onionCache?.key) part = null;
     if (part) {
       px = Math.max(0, part.x0); py = Math.max(0, part.y0);
       pw = Math.min(w, part.x1) - px; ph = Math.min(hh, part.y1) - py;
@@ -1156,10 +1193,10 @@ export class Editor {
       if (pw * ph > w * hh * 0.6) part = null; // most of the screen anyway
     }
     if (part) { ctx.save(); ctx.beginPath(); ctx.rect(px, py, pw, ph); ctx.clip(); }
-    try { this.drawScene(ctx, dpr, w, hh, part ? { px, py, pw, ph } : null); } finally { if (part) ctx.restore(); }
+    try { this.drawScene(ctx, dpr, w, hh, part ? { px, py, pw, ph } : null, quick); } finally { if (part) ctx.restore(); }
   }
 
-  private drawScene(ctx: CanvasRenderingContext2D, dpr: number, w: number, hh: number, part: { px: number; py: number; pw: number; ph: number } | null) {
+  private drawScene(ctx: CanvasRenderingContext2D, dpr: number, w: number, hh: number, part: { px: number; py: number; pw: number; ph: number } | null, quick = false) {
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.globalAlpha = 1;
     ctx.globalCompositeOperation = 'source-over';
@@ -1188,19 +1225,39 @@ export class Editor {
 
     const root = this.objectViewId ? this.isolatedTree(this.objectViewId) : this.solo ? this.soloTree() : this.root;
     if (part) {
-      // render just this piece into a small canvas (sizes rounded up so it can be reused)
-      const cw = Math.ceil(part.pw / 128) * 128, ch = Math.ceil(part.ph / 128) * 128;
-      if (!this.partCanvas || this.partCanvas.width < cw || this.partCanvas.height < ch) this.partCanvas = new OffscreenCanvas(Math.max(cw, this.partCanvas?.width ?? 0), Math.max(ch, this.partCanvas?.height ?? 0));
-      const pc = this.partCanvas, pctx = pc.getContext('2d')!;
+      // render just this piece into a small canvas (sizes rounded up so it can be reused),
+      // with enough around it for Effects that look at neighbouring pixels
+      const pad = this.effectPad();
+      const ox = Math.max(0, part.px - pad), oy = Math.max(0, part.py - pad), dx = part.px - ox, dy = part.py - oy;
+      const nw = Math.min(w, part.px + part.pw + pad) - ox, nh = Math.min(hh, part.py + part.ph + pad) - oy;
+      const cw = Math.ceil(nw / 128) * 128, ch = Math.ceil(nh / 128) * 128;
+      let pc = this.partCanvas;
+      if (!pc || pc.width < cw || pc.height < ch || pc.width * pc.height > cw * ch * 6) pc = this.partCanvas = new OffscreenCanvas(cw, ch);
+      const pctx = pc.getContext('2d')!;
       pctx.setTransform(1, 0, 0, 1, 0, 0);
       pctx.clearRect(0, 0, pc.width, pc.height);
-      this.partRenderer.render(pctx, new DOMMatrix().translate(-part.px, -part.py).multiply(m), pc.width, pc.height, root, env);
+      this.partRenderer.render(pctx, new DOMMatrix().translate(-ox, -oy).multiply(m), pc.width, pc.height, root, env);
       ctx.save();
       ctx.setTransform(1, 0, 0, 1, 0, 0);
-      ctx.drawImage(pc, 0, 0, part.pw, part.ph, part.px, part.py, part.pw, part.ph);
+      ctx.drawImage(pc, dx, dy, part.pw, part.ph, part.px, part.py, part.pw, part.ph);
       ctx.restore();
-    } else this.renderer.render(ctx, m, w, hh, root, env);
-    if (this.anim && this.onion.on && !this.objectViewId) this.drawOnion(ctx, m, w, hh);
+      this.snap = null; // the kept picture misses this change
+      // edges of shapes can come out a hair different in pieces: tidy up once the pen rests
+      clearTimeout(this.settleTimer);
+      this.settleTimer = window.setTimeout(() => { if (!this.stroke) this.requestRender(undefined, true); }, 700);
+    } else if (quick && this.snap && this.renderer.picture) {
+      ctx.setTransform(m.multiply(this.snap.m.inverse()));
+      ctx.drawImage(this.renderer.picture, 0, 0);
+      clearTimeout(this.settleTimer);
+      this.settleTimer = window.setTimeout(() => this.requestRender(), 130);
+    } else {
+      clearTimeout(this.settleTimer);
+      const t0 = performance.now();
+      this.renderer.render(ctx, m, w, hh, root, env);
+      const at = performance.now();
+      this.snap = { m, w, h: hh, ms: at - t0, at };
+    }
+    if (this.onionShown()) this.drawOnion(ctx, m, w, hh, quick);
 
     ctx.setTransform(m);
     const scale = Math.hypot(m.a, m.b);
@@ -1225,6 +1282,11 @@ export class Editor {
     this.zoomLabel.textContent = Math.round(Math.hypot(this.view.a, this.view.b) * 100) + '%';
   }
 
+  private playCache = new Map<number, OffscreenCanvas>();
+  private playCacheSize = '';
+  /** The redraw being asked for only moves playback on (it changes no picture). */
+  private playTick = false;
+
   /** Playback and the Export view in Animations: only what the Camera sees, fitted to the screen. */
   private drawCameraView(ctx: CanvasRenderingContext2D, w: number, hh: number, dpr: number) {
     const i = this.shownFrame();
@@ -1236,44 +1298,91 @@ export class Editor {
     const ow = Math.round(W * s), oh = Math.round(H * s);
     const ox = Math.round((w - ow) / 2), oy = Math.round((hh - oh) / 2);
     void root; void f;
-    this.composeFrame(i, ctx, ox, oy, ow, oh, this.renderer);
+    this.snap = null;
+    const size = ow + 'x' + oh;
+    if (this.playCacheSize !== size) { this.playCache.clear(); this.playCacheSize = size; }
+    let kept = this.playing ? this.playCache.get(i) : undefined;
+    if (kept) ctx.drawImage(kept, ox, oy);
+    else {
+      this.composeFrame(i, ctx, ox, oy, ow, oh, this.renderer);
+      // keep played frames, so the next time round (loops, slow frames) they only need copying
+      if (this.playing && (this.playCache.size + 1) * ow * oh * 4 < PLAY_CACHE_BYTES) {
+        kept = new OffscreenCanvas(ow, oh);
+        kept.getContext('2d')!.drawImage(this.stage, ox, oy, ow, oh, 0, 0, ow, oh);
+        this.playCache.set(i, kept);
+      }
+    }
     this.zoomLabel.textContent = this.playing ? `${i + 1} / ${this.frames.length}` : Math.round(s / dpr * 100) + '%';
   }
 
-  private onionCache: { key: string; canvas: OffscreenCanvas } | null = null;
+  private onionCache: { key: string; canvas: OffscreenCanvas; m: DOMMatrix } | null = null;
+  private onionRenderer = new Renderer();
+  /** Counts changes to each frame's drawings, so its ghost is redrawn when needed. */
+  private frameVersion = new Map<string, number>();
+  private onionMemo: { quick: string; plan: { key: string; picks: { i: number; tint: string; a: number; hide: Set<string> }[] } | null } | null = null;
 
-  /** Onion skin: earlier and later frames, tinted, over the current one. Only what changed shows. */
-  private drawOnion(ctx: CanvasRenderingContext2D, m: DOMMatrix, w: number, hh: number) {
+  private onionShown() { return this.anim && this.onion.on && !this.objectViewId && !this.playing && !this.exportView; }
+
+  /** Which ghosts to show and what to leave out of them; `key` changes only when that picture would. */
+  private onionPlan(m: DOMMatrix, w: number, hh: number) {
     const o = this.onion;
+    const quick = [m.toString(), w, hh, this.treeVersion, this.cur, this.selectedId, this.sceneFilter, JSON.stringify(o)].join('|');
+    if (this.onionMemo?.quick === quick) return this.onionMemo.plan;
+    const done = (plan: NonNullable<Editor['onionMemo']>['plan']) => { this.onionMemo = { quick, plan }; return plan; };
     // onion skin stays inside the current scene
     const sid = sceneOf(this.root)?.id;
     const list = this.visibleFrames().filter((i) => sceneOf(this.frames[i].root)?.id === sid);
     const pos = list.indexOf(this.cur);
-    if (pos < 0) return;
-    const picks: { i: number; tint: string; a: number }[] = [];
-    for (let k = 1; k <= o.before; k++) if (pos - k >= 0) picks.push({ i: list[pos - k], tint: o.colorBefore, a: o.opacity * (1 - (k - 1) / (o.before + 1)) });
-    for (let k = 1; k <= o.after; k++) if (pos + k < list.length) picks.push({ i: list[pos + k], tint: o.colorAfter, a: o.opacity * (1 - (k - 1) / (o.after + 1)) });
-    if (!picks.length) return;
-    const key = [m.toString(), w, hh, this.treeVersion, this.cur, JSON.stringify(o), this.selectedId, picks.map((p) => this.frames[p.i].id).join()].join('|');
+    if (pos < 0) return done(null);
+    const picks: { i: number; tint: string; a: number; hide: Set<string> }[] = [];
+    for (let k = 1; k <= o.before; k++) if (pos - k >= 0) picks.push({ i: list[pos - k], tint: o.colorBefore, a: o.opacity * (1 - (k - 1) / (o.before + 1)), hide: new Set() });
+    for (let k = 1; k <= o.after; k++) if (pos + k < list.length) picks.push({ i: list[pos + k], tint: o.colorAfter, a: o.opacity * (1 - (k - 1) / (o.after + 1)), hide: new Set() });
+    if (!picks.length) return done(null);
+    const cur = byId(this.root), sigs = new Map<string, string | null>();
+    const curSig = (id: string) => {
+      if (!sigs.has(id)) { const c = cur.get(id); sigs.set(id, c ? this.objSig(c, this.layers) : null); }
+      return sigs.get(id)!;
+    };
+    let only: Set<string> | null = null;
+    if (o.selectedOnly && this.selected.type !== 'canvas') { only = new Set(); walk(this.selected, (c) => only!.add(c.id)); }
+    const parts = [m.toString(), w, hh, JSON.stringify(o)];
+    for (const p of picks) {
+      const f = this.frames[p.i];
+      parts.push('#' + f.id + ':' + (this.frameVersion.get(f.id) ?? 0));
+      walk(f.root, (g) => {
+        const sig = this.objSig(g, f.layers);
+        if (g.type !== 'canvas' && g.type !== 'scene' && g.type !== 'default' && (curSig(g.id) === sig || g.noOnion || (only && !only.has(g.id)))) { p.hide.add(g.id); parts.push('-' + g.id); } else parts.push(sig);
+      });
+    }
+    return done({ key: parts.join('|'), picks });
+  }
+
+  /** Onion skin: earlier and later frames, tinted, over the current one. Only what changed shows. */
+  private drawOnion(ctx: CanvasRenderingContext2D, m: DOMMatrix, w: number, hh: number, quick = false) {
+    const o = this.onion;
+    if (quick && this.onionCache) {
+      ctx.save();
+      ctx.setTransform(m.multiply(this.onionCache.m.inverse()));
+      ctx.drawImage(this.onionCache.canvas, 0, 0);
+      ctx.restore();
+      return;
+    }
+    const plan = this.onionPlan(m, w, hh);
+    if (!plan) return;
+    const { key, picks } = plan;
     if (this.onionCache?.key !== key) {
       const out = new OffscreenCanvas(w, hh);
       const octx = out.getContext('2d')!;
-      const cur = byId(this.root);
-      const curSig = (id: string) => { const c = cur.get(id); return c ? this.objSig(c, this.layers) : null; };
-      let only: Set<string> | null = null;
-      if (o.selectedOnly && this.selected.type !== 'canvas') { only = new Set(); walk(this.selected, (c) => only!.add(c.id)); }
       for (const p of picks) {
         const f = this.frames[p.i];
         const ghost = cloneObj(f.root);
         walk(ghost, (g) => {
           if (g.type === 'canvas' || g.type === 'scene' || g.type === 'default') return;
-          const same = curSig(g.id) === this.objSig(g, f.layers);
-          const out = g.noOnion || (only && !only.has(g.id));
-          if (same || out) g.visible = false; else g.ignoreParentHide = true;
+          if (p.hide.has(g.id)) g.visible = false; else g.ignoreParentHide = true;
         });
         const layer = new OffscreenCanvas(w, hh);
         const lctx = layer.getContext('2d')!;
-        new Renderer().render(lctx, m, w, hh, ghost, { ...this.envNoStroke(), layers: f.layers, exporting: true, clipToCanvas: false, stroke: null });
+        this.onionRenderer.render(lctx, m, w, hh, ghost, { ...this.envNoStroke(), layers: f.layers, exporting: true, clipToCanvas: false, stroke: null });
         if (o.outline) {
           // thin outline of the ghost's edges: the shape minus itself shifted inward
           const inner = new OffscreenCanvas(w, hh), ic = inner.getContext('2d')!;
@@ -1293,7 +1402,7 @@ export class Editor {
           octx.drawImage(layer, 0, 0);
         }
       }
-      this.onionCache = { key, canvas: out };
+      this.onionCache = { key, canvas: out, m };
     }
     ctx.save();
     ctx.setTransform(1, 0, 0, 1, 0, 0);
@@ -1815,7 +1924,7 @@ export class Editor {
         this.zoomAt(p.x, p.y, k);
       } else {
         this.view = new DOMMatrix().translate(-e.deltaX, 0).multiply(this.view);
-        this.requestRender();
+        this.viewMoved();
       }
     }, { passive: false });
     this.onKey = this.onKey.bind(this);
@@ -1880,7 +1989,7 @@ export class Editor {
     const cur = Math.hypot(this.view.a, this.view.b);
     const nk = Math.max(0.03, Math.min(40, cur * k)) / cur;
     this.view = new DOMMatrix().translate(x, y).scale(nk, nk).translate(-x, -y).multiply(this.view);
-    this.requestRender();
+    this.viewMoved();
   }
 
   private onDown(e: PointerEvent) {
@@ -1964,7 +2073,7 @@ export class Editor {
       erase ? { ...this.settings.eraser } : { ...this.penSettings(def) },
       this.settings.color,
       {
-        layer, beforeTouch: (key, existed) => { if (!before.has(key)) before.set(key, existed ? copyTile(layer.tiles.get(key)!) : null); },
+        layer, beforeTouch: (key, existed) => { if (!before.has(key)) before.set(key, existed ? snapshotBefore(layer.tiles.get(key)!) : null); },
         sample: def.mode === 'shade' || def.mode === 'light' ? this.belowSampler(o) : undefined,
       },
     );
@@ -2011,7 +2120,7 @@ export class Editor {
     if (shape) stroke.settings.smoothing = 0;
     this.stroke = { objId: o.id, stroke, pointerId: e.pointerId, before };
     if (!shape) stroke.add(d.x - o.x, d.y - o.y, this.pressure(e));
-    this.requestRender();
+    this.requestRender(this.areaOf(o, stroke.takeDirty()));
     return true;
   }
 
@@ -2020,7 +2129,7 @@ export class Editor {
     const p = this.local(e);
     if (this.pan && e.pointerId === this.pan.pointerId) {
       this.view = new DOMMatrix().translate(p.x - this.pan.x, p.y - this.pan.y).multiply(this.pan.view0);
-      this.requestRender();
+      this.viewMoved();
       return;
     }
     const d = this.toDoc(p.x, p.y);
@@ -2056,7 +2165,7 @@ export class Editor {
       const o = findObj(this.root, this.stroke.objId)!;
       if (this.shapeDraft) {
         this.stroke.stroke.replay(this.shapePath(this.shapeDraft.start, d, o));
-        this.requestRender();
+        this.requestRender(this.areaOf(o, this.stroke.stroke.area));
         return;
       }
       const evs = (e.getCoalescedEvents?.() || []).length ? e.getCoalescedEvents() : [e];
@@ -2065,7 +2174,7 @@ export class Editor {
         const dd = this.toDoc(q.x, q.y);
         this.stroke.stroke.add(dd.x - o.x, dd.y - o.y, this.pressure(ev));
       }
-      this.requestRender(this.strokeDirty(o));
+      this.requestRender(this.areaOf(o, this.stroke.stroke.takeDirty()));
     }
   }
 
@@ -2098,7 +2207,7 @@ export class Editor {
     const o = findObj(this.root, st.objId);
     const layer = this.layers.get(st.objId)!;
     if (cancel || !o) {
-      for (const [k, t] of st.before) { if (t) layer.tiles.set(k, copyTile(t)); else layer.tiles.delete(k); }
+      for (const [k, t] of st.before) { if (t) layer.tiles.set(k, tileFromSnapshot(t)); else layer.tiles.delete(k); }
       this.requestRender();
       return;
     }
@@ -2114,18 +2223,18 @@ export class Editor {
     if (!wasShape && !straightened && this.settings.clean.on) st.stroke.clean(this.settings.clean.amount, this.settings.clean.keepCorners);
     this.clipToShapes(o, st.stroke);
     st.stroke.commit();
-    this.pushTileStep(st.objId, st.before, wasShape ? 'Shape' : st.stroke.erase ? 'Erase' : 'Stroke');
+    this.pushTileStep(st.objId, st.before, wasShape ? 'Shape' : st.stroke.erase ? 'Erase' : 'Stroke', this.areaOf(o, st.stroke.area));
   }
 
   /** Records changed tiles of a Drawing (snapshot `before` vs now) as one undo step. */
-  private pushTileStep(id: string, before: Map<string, TileCanvas | null>, label: string) {
+  private pushTileStep(id: string, before: Map<string, TileCanvas | null>, label: string, area?: Area) {
     const layer = this.layers.get(id)!;
     const after = new Map<string, TileCanvas | null>();
-    for (const k of before.keys()) { const t = layer.tiles.get(k); after.set(k, t ? copyTile(t) : null); }
+    for (const k of before.keys()) { const t = layer.tiles.get(k); after.set(k, t ? snapshotAfter(t) : null); }
     const apply = (m: Map<string, TileCanvas | null>) => {
       const l = this.layers.get(id)!;
       for (const [k, t] of m) {
-        if (t) l.tiles.set(k, copyTile(t)); else l.tiles.delete(k);
+        if (t) l.tiles.set(k, tileFromSnapshot(t)); else l.tiles.delete(k);
         this.dirtyTiles.add(id + '|' + k);
       }
       this.markDirty();
@@ -2136,7 +2245,7 @@ export class Editor {
     this.history.push({ label, undo: () => apply(before), redo: () => apply(after) });
     this.markDirty();
     this.scheduleThumb(id);
-    this.requestRender();
+    this.requestRender(area);
   }
 
   private viewScale() { return Math.hypot(this.view.a, this.view.b); }
@@ -2337,7 +2446,7 @@ export class Editor {
     const layer = this.layerFor(o);
     const before = new Map<string, TileCanvas | null>();
     paintMask(layer, m, wr.x, wr.y, o.x, o.y, paint, (key, existed) => {
-      if (!before.has(key)) before.set(key, existed ? copyTile(layer.tiles.get(key)!) : null);
+      if (!before.has(key)) before.set(key, existed ? snapshotBefore(layer.tiles.get(key)!) : null);
     });
     this.pushTileStep(o.id, before, 'Fill');
   }
@@ -2375,7 +2484,7 @@ export class Editor {
     if (tileIsEmptyCanvas(canvas)) { toast('Nothing there on the selected Drawing'); return; }
     const before = new Map<string, TileCanvas | null>();
     layer.forRect(bx, by, bx + bw, by + bh, false, (ctx, _tx, _ty, key) => {
-      if (!before.has(key)) before.set(key, copyTile(layer.tiles.get(key)!));
+      if (!before.has(key)) before.set(key, snapshotBefore(layer.tiles.get(key)!));
       ctx.globalCompositeOperation = 'destination-out';
       ctx.beginPath(); poly.forEach((q, i) => (i ? ctx.lineTo(q.x, q.y) : ctx.moveTo(q.x, q.y))); ctx.closePath(); ctx.fill();
       ctx.globalCompositeOperation = 'source-over';
@@ -2397,12 +2506,12 @@ export class Editor {
     const x = fl.x + fl.dx, y = fl.y + fl.dy, w = fl.canvas.width, hh = fl.canvas.height;
     const existing = new Set(layer.tiles.keys());
     layer.forRect(x, y, x + w, y + hh, true, (ctx, _tx, _ty, key) => {
-      if (!fl.before.has(key)) fl.before.set(key, existing.has(key) ? copyTile(layer.tiles.get(key)!) : null);
+      if (!fl.before.has(key)) fl.before.set(key, existing.has(key) ? snapshotBefore(layer.tiles.get(key)!) : null);
       ctx.drawImage(fl.canvas, x, y);
     });
     if (fl.dx === 0 && fl.dy === 0 && !fl.dup) {
       // nothing moved: put the original tiles back exactly, no undo step
-      for (const [k, t] of fl.before) { if (t) layer.tiles.set(k, copyTile(t)); else layer.tiles.delete(k); }
+      for (const [k, t] of fl.before) { if (t) layer.tiles.set(k, tileFromSnapshot(t)); else layer.tiles.delete(k); }
       this.requestRender();
       return;
     }
@@ -2419,7 +2528,7 @@ export class Editor {
     const x = fl.x + fl.dx, y = fl.y + fl.dy, w = fl.canvas.width, hh = fl.canvas.height;
     const existing = new Set(layer.tiles.keys());
     layer.forRect(x, y, x + w, y + hh, true, (ctx, _tx, _ty, key) => {
-      if (!fl.before.has(key)) fl.before.set(key, existing.has(key) ? copyTile(layer.tiles.get(key)!) : null);
+      if (!fl.before.has(key)) fl.before.set(key, existing.has(key) ? snapshotBefore(layer.tiles.get(key)!) : null);
       ctx.drawImage(fl.canvas, x, y);
     });
     fl.dup = true;
@@ -2563,7 +2672,7 @@ export class Editor {
       v = new DOMMatrix().translate(mx, my).rotate(snapTo - rot).translate(-mx, -my).multiply(v);
     }
     this.view = v;
-    this.requestRender();
+    this.viewMoved();
   }
 
   private touchUp(e: PointerEvent) {
@@ -3904,6 +4013,7 @@ export class Editor {
   destroy() {
     if (this.playing) { cancelAnimationFrame(this.playing.timer); this.stopAudio(); }
     this.stopTips();
+    clearTimeout(this.settleTimer);
     window.removeEventListener('keydown', this.onKey);
     window.removeEventListener('keyup', this.onKeyUp);
     document.removeEventListener('visibilitychange', this.onVis);

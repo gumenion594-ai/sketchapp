@@ -593,7 +593,23 @@ export const EFFECTS: [string, string][] = [
 ];
 
 /** Applies an Effect to everything already drawn in buf (screen pixels). scale = screen px per doc px. */
-export function applyEffect(o: Obj, buf: OffscreenCanvasRenderingContext2D, scale: number) {
+/**
+ * How far (in screen px) an effect looks around a pixel, so a changed area can be redrawn on its own.
+ * Infinity = it depends on the whole picture.
+ */
+export function effectReach(o: Obj, scale: number): number {
+  const p = (o.props ?? {}) as Record<string, any>;
+  switch (p.effect || 'bw') {
+    case 'blur': return Math.ceil(Math.max(0, (p.amount ?? 8) * scale) * 3) + 2;
+    case 'edges': return 2;
+    case 'pixelate': return Math.ceil(Math.max(1, (p.size ?? 12) * scale)) * 2 + 2;
+    case 'simplify': return p.coloring === 'keep' ? Infinity : Math.round(Math.max(0, p.amount ?? 6) * scale) * 3 + 2;
+    default: return 0;
+  }
+}
+
+/** `ox`,`oy`: where the document's corner sits in the buffer. Grids and dither stay put on the picture. */
+export function applyEffect(o: Obj, buf: OffscreenCanvasRenderingContext2D, scale: number, ox = 0, oy = 0) {
   const p = (o.props ?? {}) as Record<string, any>;
   const c = buf.canvas, W = c.width, H = c.height;
   const kind = p.effect || 'bw';
@@ -626,13 +642,15 @@ export function applyEffect(o: Obj, buf: OffscreenCanvasRenderingContext2D, scal
   if (kind === 'saturation') return filtered(`saturate(${Math.max(0, 1 + (p.amount ?? 50) / 100)})`);
   if (kind === 'pixelate') {
     const size = Math.max(1, (p.size ?? 12) * scale);
-    const sw = Math.max(1, Math.round(W / size)), sh = Math.max(1, Math.round(H / size));
+    // the grid starts at the document's corner, so blocks don't crawl while the view moves
+    const gx = ((ox % size) + size) % size - size, gy = ((oy % size) + size) % size - size;
+    const sw = Math.max(1, Math.ceil((W - gx) / size)), sh = Math.max(1, Math.ceil((H - gy) / size));
     const small = new OffscreenCanvas(sw, sh), sg = small.getContext('2d')!;
     sg.imageSmoothingEnabled = true; sg.imageSmoothingQuality = 'medium';
-    sg.drawImage(c, 0, 0, sw, sh);
+    sg.drawImage(c, gx, gy, sw * size, sh * size, 0, 0, sw, sh);
     const t = new OffscreenCanvas(W, H), g = t.getContext('2d')!;
     g.imageSmoothingEnabled = false;
-    g.drawImage(small, 0, 0, W, H);
+    g.drawImage(small, gx, gy, sw * size, sh * size);
     buf.save(); buf.setTransform(1, 0, 0, 1, 0, 0);
     buf.globalAlpha = amt; buf.globalCompositeOperation = 'source-atop';
     buf.drawImage(t, 0, 0); buf.restore();
@@ -652,10 +670,11 @@ export function applyEffect(o: Obj, buf: OffscreenCanvasRenderingContext2D, scal
     }
   } else if (kind === 'posterize') {
     const L = Math.max(2, Math.min(16, p.levels ?? 4)), dither = p.dither || 'none', keepHue = !!p.keepHue;
+    const dx = -Math.round(ox), dy = -Math.round(oy);
     const bayer = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5];
     for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
       const i = (y * W + x) * 4;
-      const off = dither === 'ordered' ? (bayer[(y & 3) * 4 + (x & 3)] / 16 - 0.5) : dither === 'noise' ? hash(x, y, 3) - 0.5 : 0;
+      const off = dither === 'ordered' ? (bayer[((y + dy) & 3) * 4 + ((x + dx) & 3)] / 16 - 0.5) : dither === 'noise' ? hash(x + dx, y + dy, 3) - 0.5 : 0;
       const q = (v: number) => Math.max(0, Math.min(255, Math.round((v / 255) * (L - 1) + off) * (255 / (L - 1))));
       if (keepHue) {
         const l = d[i] * 0.299 + d[i + 1] * 0.587 + d[i + 2] * 0.114 || 1;
@@ -708,16 +727,27 @@ function simplifyPixels(d: Uint8ClampedArray, W: number, H: number, p: Record<st
 }
 
 function boxBlur(src: Float32Array<ArrayBufferLike>, W: number, H: number, r: number, horiz: boolean): Float32Array<ArrayBufferLike> {
-  const out = new Float32Array(W * H);
-  const n = horiz ? W : H, m = horiz ? H : W;
-  for (let j = 0; j < m; j++) {
-    let acc = 0;
-    const idx = (i: number) => horiz ? j * W + Math.min(n - 1, Math.max(0, i)) : Math.min(n - 1, Math.max(0, i)) * W + j;
-    for (let i = -r; i <= r; i++) acc += src[idx(i)];
-    for (let i = 0; i < n; i++) {
-      out[horiz ? j * W + i : i * W + j] = acc / (2 * r + 1);
-      acc += src[idx(i + r + 1)] - src[idx(i - r)];
+  const out = new Float32Array(W * H), k = 1 / (2 * r + 1);
+  if (horiz) {
+    for (let y = 0; y < H; y++) {
+      const o = y * W, last = o + W - 1;
+      let acc = src[o] * r;
+      for (let i = 0; i <= r; i++) acc += src[Math.min(last, o + i)];
+      for (let i = o; i <= last; i++) {
+        out[i] = acc * k;
+        const a = i + r + 1, b = i - r;
+        acc += src[a > last ? last : a] - src[b < o ? o : b];
+      }
     }
+    return out;
+  }
+  // down the columns, but walking row by row: much kinder to the memory cache
+  const acc = new Float64Array(W), end = (H - 1) * W;
+  for (let x = 0; x < W; x++) acc[x] = src[x] * r;
+  for (let i = 0; i <= r; i++) { const o = Math.min(H - 1, i) * W; for (let x = 0; x < W; x++) acc[x] += src[o + x]; }
+  for (let y = 0; y < H; y++) {
+    const o = y * W, a = Math.min(end, o + (r + 1) * W), b = Math.max(0, o - r * W);
+    for (let x = 0; x < W; x++) { out[o + x] = acc[x] * k; acc[x] += src[a + x] - src[b + x]; }
   }
   return out;
 }

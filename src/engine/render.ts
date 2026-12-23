@@ -8,7 +8,7 @@ import { Obj } from '../model/types';
 import { TileLayer, TILE, parseKey } from './tiles';
 import type { Stroke } from './brushes';
 import { videoFrame } from './video';
-import { drawLook, drawMask, applyEffect, FILL_TYPES, followsShape, drawShapeRings } from './objects';
+import { drawLook, drawMask, applyEffect, FILL_TYPES, followsShape, drawShapeRings, textBounds } from './objects';
 
 type AnyCtx = CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D;
 
@@ -35,10 +35,14 @@ export function workRect(env: Pick<RenderEnv, 'docW' | 'docH' | 'margin' | 'marg
   return { x: -env.margin, y: -env.marginY, w: env.docW + env.margin * 2, h: env.docH + env.marginY * 2 };
 }
 
+/** Part of the picture being drawn, in whole device pixels. */
+interface Region { x: number; y: number; w: number; h: number }
+
 class BufPool {
   bufs: OffscreenCanvas[] = [];
   w = 0; h = 0;
-  get(level: number, w: number, h: number): OffscreenCanvasRenderingContext2D {
+  /** A cleared buffer. With `reg`, only that part is cleared and drawn to: the rest holds leftovers and must not be read. */
+  get(level: number, w: number, h: number, reg?: Region): OffscreenCanvasRenderingContext2D {
     if (w !== this.w || h !== this.h) { this.bufs = []; this.w = w; this.h = h; }
     let b = this.bufs[level];
     if (!b) { b = new OffscreenCanvas(w, h); this.bufs[level] = b; }
@@ -46,13 +50,17 @@ class BufPool {
     c.setTransform(1, 0, 0, 1, 0, 0);
     c.globalAlpha = 1;
     c.globalCompositeOperation = 'source-over';
-    c.clearRect(0, 0, w, h);
+    c.restore(); c.save(); // drops the clip of the last use
+    if (reg) { c.beginPath(); c.rect(reg.x, reg.y, reg.w, reg.h); c.clip(); c.clearRect(reg.x, reg.y, reg.w, reg.h); } else c.clearRect(0, 0, w, h);
     return c;
   }
 }
 
 export class Renderer {
   private pool = new BufPool();
+
+  /** The last picture drawn (before it was put on the target), at the size it was drawn. */
+  get picture(): OffscreenCanvas | undefined { return this.pool.bufs[0]; }
 
   render(ctx: AnyCtx, m: DOMMatrix, w: number, h: number, root: Obj, env: RenderEnv) {
     const inv = m.inverse();
@@ -70,6 +78,9 @@ function visibleDocRect(inv: DOMMatrix, w: number, h: number) {
   };
 }
 
+/** Pool slot for the scratch picture of a stroke that mixes with its own Drawing. */
+const TMP = 60;
+
 class Pass {
   private rootLevel = new Set<string>();
   constructor(
@@ -86,6 +97,7 @@ class Pass {
     this.rootLevel = new Set();
     const mark = (o: Obj) => { for (const c of o.children) { this.rootLevel.add(c.id); if (FILL_TYPES.includes(c.type) || c.type === 'scene' || c.type === 'default') mark(c); } };
     mark(root);
+    const all: Region = { x: 0, y: 0, w: this.w, h: this.h };
     const buf = this.pool.get(0, this.w, this.h);
     buf.save();
     buf.setTransform(this.m);
@@ -94,9 +106,44 @@ class Pass {
     buf.clip();
     buf.setTransform(1, 0, 0, 1, 0, 0);
     const hidden = !root.visible;
-    for (const c of root.children) this.node(c, buf, 1, hidden, root);
+    for (const c of root.children) this.node(c, buf, 1, hidden, root, all);
     buf.restore();
-    this.composite(this.out, buf.canvas, 1, 'source-over');
+    this.composite(this.out, buf.canvas, 1, 'source-over', all);
+  }
+
+  /** Where on the screen a clipping object can show anything, or `reg` when that isn't known cheaply. */
+  private regionOf(o: Obj, reg: Region): Region {
+    const p = (o.props ?? {}) as Record<string, any>;
+    let b: { x0: number; y0: number; x1: number; y1: number } | null = null;
+    let pad = 2;
+    if (o.type === 'drawing') {
+      const st = this.env.stroke?.objId === o.id ? this.env.stroke.stroke : null;
+      if (this.env.floating?.objId === o.id) return reg;
+      const all = [this.env.layers.get(o.id)?.bounds(), st?.buffer.bounds()].filter((v) => !!v);
+      if (!all.length) return { x: reg.x, y: reg.y, w: 0, h: 0 };
+      b = { x0: Math.min(...all.map((v) => v!.x0)), y0: Math.min(...all.map((v) => v!.y0)), x1: Math.max(...all.map((v) => v!.x1)), y1: Math.max(...all.map((v) => v!.y1)) };
+    } else if ((o.type === 'shape' || o.type === 'line') && p.points?.length) {
+      // rings of a follow-the-shape Hatching go outside the Shape
+      if (o.type === 'shape' && o.children.some((c) => c.type === 'hatching' && c.props?.mode === 'shape')) return reg;
+      b = { x0: Infinity, y0: Infinity, x1: -Infinity, y1: -Infinity };
+      for (const q of p.points) { b.x0 = Math.min(b.x0, q.x); b.y0 = Math.min(b.y0, q.y); b.x1 = Math.max(b.x1, q.x); b.y1 = Math.max(b.y1, q.y); }
+      // smooth curves swing outside their points
+      pad += Math.max(b.x1 - b.x0, b.y1 - b.y0) * 0.6 + (o.type === 'line' ? (p.thickness ?? 0) : 0);
+    } else if (o.type === 'text' && p.text) {
+      const t = textBounds(p);
+      b = { x0: t.x, y0: t.y, x1: t.x + t.w, y1: t.y + t.h };
+      pad += (p.size || 64) * 0.6;
+    } else if (o.type === 'image' && p.w && p.h) b = { x0: 0, y0: 0, x1: p.w, y1: p.h };
+    if (!b) return reg;
+    const mm = this.m.translate(o.x, o.y);
+    let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+    for (const [x, y] of [[b.x0 - pad, b.y0 - pad], [b.x1 + pad, b.y0 - pad], [b.x0 - pad, b.y1 + pad], [b.x1 + pad, b.y1 + pad]]) {
+      const X = mm.a * x + mm.c * y + mm.e, Y = mm.b * x + mm.d * y + mm.f;
+      x0 = Math.min(x0, X); y0 = Math.min(y0, Y); x1 = Math.max(x1, X); y1 = Math.max(y1, Y);
+    }
+    x0 = Math.max(reg.x, Math.floor(x0) - 1); y0 = Math.max(reg.y, Math.floor(y0) - 1);
+    x1 = Math.min(reg.x + reg.w, Math.ceil(x1) + 1); y1 = Math.min(reg.y + reg.h, Math.ceil(y1) + 1);
+    return { x: x0, y: y0, w: Math.max(0, x1 - x0), h: Math.max(0, y1 - y0) };
   }
 
   private skip(o: Obj) {
@@ -105,12 +152,12 @@ class Pass {
 
   private get scale() { return Math.hypot(this.m.a, this.m.b) || 1; }
 
-  private node(o: Obj, out: AnyCtx, level: number, ancestorHidden: boolean, parent?: Obj) {
+  private node(o: Obj, out: AnyCtx, level: number, ancestorHidden: boolean, parent: Obj, reg: Region) {
     if (this.skip(o)) return;
     const shown = o.visible && (!ancestorHidden || o.ignoreParentHide);
     if (o.type === 'effect') {
       // An Effect changes everything drawn so far in its parent (the objects above it in the list).
-      if (shown) applyEffect({ ...o, opacity: o.opacity }, out as OffscreenCanvasRenderingContext2D, this.scale);
+      if (shown) applyEffect(o, out as OffscreenCanvasRenderingContext2D, this.scale, this.m.e, this.m.f);
       return;
     }
     const kidsHidden = !shown;
@@ -123,18 +170,30 @@ class Pass {
     // Quick exit: nothing visible in this subtree
     if (!shown && !kids.some((c) => anyShown(c, true))) return;
 
-    const buf = this.pool.get(level, this.w, this.h);
+    const group = NO_CLIP.includes(o.type);
+    // An Effect inside works on this object's whole buffer, so nothing may be cropped then.
+    const effect = kids.some((c) => c.type === 'effect');
+    // A plain group (nothing in it mixes with what is around it) needs no buffer of its own.
+    if (group && !effect && (!shown || (o.opacity === 1 && o.blend === 'source-over')) && kids.every((c) => c.blend === 'source-over' || !c.visible)) {
+      for (const c of kids) this.node(c, out, level, kidsHidden, o, reg);
+      return;
+    }
+    const r = effect ? undefined : group ? reg : this.regionOf(o, reg);
+    if (r && (r.w <= 0 || r.h <= 0)) return; // nothing of it is on screen
+    const rr = r ?? { x: 0, y: 0, w: this.w, h: this.h };
+
+    const buf = this.pool.get(level, this.w, this.h, r);
     if (shown) this.content(o, buf, 1, 'source-over', parent);
-    for (const c of kids) this.node(c, buf, level + 1, kidsHidden, o);
-    if (!NO_CLIP.includes(o.type)) {
+    for (const c of kids) this.node(c, buf, level + 1, kidsHidden, o, rr);
+    if (!group) {
       // children (and effects) only show inside this object's area
-      const mask = this.pool.get(level + 1, this.w, this.h);
+      const mask = this.pool.get(level + 1, this.w, this.h, r);
       this.maskOf(o, mask);
       buf.globalCompositeOperation = 'destination-in';
-      buf.drawImage(mask.canvas, 0, 0);
+      buf.drawImage(mask.canvas, rr.x, rr.y, rr.w, rr.h, rr.x, rr.y, rr.w, rr.h);
       buf.globalCompositeOperation = 'source-over';
     }
-    this.composite(out, buf.canvas, shown ? o.opacity : 1, shown ? o.blend : 'source-over');
+    this.composite(out, buf.canvas, shown ? o.opacity : 1, shown ? o.blend : 'source-over', rr);
   }
 
   private area(o: Obj) {
@@ -161,12 +220,12 @@ class Pass {
     ctx.restore();
   }
 
-  private composite(out: AnyCtx, src: OffscreenCanvas, alpha: number, blend: GlobalCompositeOperation) {
+  private composite(out: AnyCtx, src: OffscreenCanvas, alpha: number, blend: GlobalCompositeOperation, r: Region) {
     out.save();
     out.setTransform(1, 0, 0, 1, 0, 0);
     out.globalAlpha = alpha;
     out.globalCompositeOperation = blend;
-    out.drawImage(src, 0, 0);
+    out.drawImage(src, r.x, r.y, r.w, r.h, r.x, r.y, r.w, r.h);
     out.restore();
   }
 
@@ -205,7 +264,7 @@ class Pass {
       const st = this.env.stroke && this.env.stroke.objId === o.id ? this.env.stroke.stroke : null;
       if (st && !st.direct && st.composite !== 'source-over') {
         // preview the multiply merge against the drawing itself, not the backdrop
-        const tmp = new OffscreenCanvas(this.w, this.h).getContext('2d')!;
+        const tmp = this.pool.get(TMP, this.w, this.h);
         tmp.setTransform(mm);
         if (layer) this.tiles(tmp, layer, o, mm);
         tmp.globalAlpha = st.alpha;
