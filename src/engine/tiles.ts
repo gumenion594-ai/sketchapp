@@ -47,6 +47,16 @@ export function snapshotAfter(t: TileCanvas): TileCanvas {
   return s;
 }
 
+/** A number per tile that changes with every write, to tell whether a picture made from it is out of date. */
+const REV = new WeakMap<TileCanvas, number>();
+let revs = 0;
+const touched = (t: TileCanvas) => { REV.set(t, ++revs); return t; };
+export function layerStamp(l: TileLayer): string {
+  let s = '';
+  for (const [k, t] of l.tiles) s += k + ':' + (REV.get(t) ?? (touched(t), revs)) + ';';
+  return s;
+}
+
 /** Tiles used by more than one frame. Writing to one makes a private copy first. */
 const SHARED = new WeakSet<TileCanvas>();
 /** Stored id of each tile (animations store each shared tile once). */
@@ -71,7 +81,7 @@ export class TileLayer {
     const k = tileKey(tx, ty);
     let t = this.tiles.get(k);
     if (!t) { t = makeTile(); this.tiles.set(k, t); }
-    return this.own(k, t);
+    return touched(this.own(k, t));
   }
 
   /** Before writing: a tile shared with another frame is replaced by a private copy. */
@@ -103,7 +113,7 @@ export class TileLayer {
           t = makeTile();
           this.tiles.set(k, t);
         }
-        t = this.own(k, t);
+        t = touched(this.own(k, t));
         const ctx = t.getContext('2d')!;
         ctx.setTransform(1, 0, 0, 1, -tx * TILE, -ty * TILE);
         fn(ctx, tx, ty, k, t);

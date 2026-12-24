@@ -23,9 +23,13 @@ import { TimeLapse } from './timelapse';
 import { saveFile, pickFiles } from './files';
 import { findAreas, traceMask, toOutline, FoundArea } from '../engine/trace';
 import { extractLines, LINE_DEFAULTS } from '../engine/lines';
-import { drawLook, getImage, effectReach, outlinePath, outlineLoops, objMatrix, FILL_TYPES, simplifyStroke, textBounds, EFFECTS, PATH_TYPES, setImageLoadedCallback } from '../engine/objects';
+import { MATERIALS, applyMaterial } from '../engine/material';
+import { PARTICLES, frameClock } from '../engine/particles';
+import { is3D, get3D, load3D, on3DReady, ready3D, surfaceSize, walkFlat, JOINTS, POSES } from '../engine/bridge3d';
+import type { View3D } from './view3d';
+import { drawLook, getImage, applyEffect, effectReach, outlinePath, outlineLoops, objMatrix, FILL_TYPES, simplifyStroke, textBounds, EFFECTS, PATH_TYPES, setImageLoadedCallback } from '../engine/objects';
 import { splitVideo, setVideoReadyCallback, videoBlobs, setVideoBlob } from '../engine/video';
-import { eraseId, Renderer, RenderEnv, workRect, renderExport, renderExportArea, sampleColor, renderFrame, cameraRect, findCamera } from '../engine/render';
+import { eraseId, Renderer, RenderEnv, workRect, renderExport, renderExportArea, sampleColor, renderFrame, cameraRect, findCamera, surfacePicture } from '../engine/render';
 import { History } from '../engine/history';
 import { store, TileRecord } from '../store/db';
 import { h, toast, popover, prompt, dialog, menuList } from './dom';
@@ -37,9 +41,11 @@ type HandleKind = 'symCenter' | 'symAngle' | 'vp' | 'pt' | 'g0' | 'g1' | 'hc' | 
 /** Transform handles, by index: corners, sides, turn. */
 const XF = ['tl', 'tr', 'br', 'bl', 't', 'r', 'b', 'l', 'rot'] as const;
 /** Objects with a small picture in the list (Drawings and Colors have their own). */
-const LOOKS: ObjType[] = ['shape', 'cutout', 'line', 'text', 'image', 'gradient', 'pattern', 'noise', 'hatching', 'fractal'];
+const LOOKS: ObjType[] = ['shape', 'cutout', 'line', 'text', 'image', 'gradient', 'pattern', 'noise', 'hatching', 'fractal', 'mesh', 'plane', 'dummy', 'material', 'effect'];
 /** What the eraser works on besides Drawings (with an erase mask). */
-const ERASABLE: ObjType[] = ['text', 'image', 'shape', 'cutout', 'line', 'color', 'gradient', 'pattern', 'noise', 'hatching', 'fractal', 'effect'];
+const ERASABLE: ObjType[] = ['text', 'image', 'shape', 'cutout', 'line', 'color', 'gradient', 'pattern', 'noise', 'hatching', 'fractal', 'effect', 'material', 'particle'];
+const poseProps = (k: string) => Object.fromEntries(JOINTS.map(([j]) => ['j_' + j, [...(POSES[k].j[j] ?? [0, 0, 0])]]));
+const pc = (v: number) => Math.round(v * 100) + '%';
 /** Pixels copied with the lasso; can be pasted in any document. */
 let clipboard: { canvas: OffscreenCanvas; x: number; y: number } | null = null;
 type Tool = 'pen' | 'eraser' | 'picker' | 'move' | 'lasso' | 'shape' | 'fill';
@@ -194,7 +200,7 @@ export class Editor {
 
   // input state
   private stroke: { objId: string; stroke: Stroke; pointerId: number; before: Map<string, TileCanvas | null> } | null = null;
-  private moveDrag: { pointerId: number; start: DOMPoint; objs: { o: Obj; x: number; y: number }[]; moved: boolean; before: Obj } | null = null;
+  private moveDrag: { pointerId: number; start: DOMPoint; host?: Obj; objs: { o: Obj; x: number; y: number }[]; moved: boolean; before: Obj } | null = null;
   private pan: { pointerId: number; x: number; y: number; view0: DOMMatrix } | null = null;
   private touches = new Map<number, TouchInfo>();
   private gesture: { t0: number; max: number; moved: boolean; view0: DOMMatrix; a: TouchInfo; b: TouchInfo; active: boolean } | null = null;
@@ -243,6 +249,7 @@ export class Editor {
       if (this.stroke || this.xform || this.moveDrag || this.handleDrag || this.floating || this.playing) return null;
       return renderExport(this.root, this.envNoStroke(), Math.min(1, 800 / Math.max(this.meta.width, this.meta.height)));
     }, !meta.noLapse);
+    this.off3D = on3DReady(() => { this.boundsMemo = null; this.lookSig.clear(); if (this.el) { this.renderPanel(); this.requestRender(); this.frameBox?.refresh(); } });
     setImageLoadedCallback(() => this.requestRender());
     setVideoReadyCallback(() => this.requestRender());
     this.stopTips = onTipLoaded(() => { this.requestRender(); this.refreshTools?.(); });
@@ -347,6 +354,7 @@ export class Editor {
       floating: this.floating ? { objId: this.floating.objId, canvas: this.floating.canvas, m: this.floating.t.translate(this.floating.x, this.floating.y) } : null,
       live: this.xform?.target === 'obj' ? { ids: this.xform.ids, m: this.xform.m } : null,
       videoAt: (o) => this.videoIndex(o, this.shownFrame()),
+      editing: this.exportView || this.playing ? undefined : this.selectedId,
     };
   }
 
@@ -384,6 +392,7 @@ export class Editor {
   }
 
 
+  private envNoStrokeFull(): RenderEnv { return { ...this.envNoStroke(), exporting: false, clipToCanvas: false }; }
   private envNoStroke() {
     const e = this.env();
     return { layers: e.layers, docW: e.docW, docH: e.docH, margin: e.margin, marginY: e.marginY };
@@ -1089,8 +1098,8 @@ export class Editor {
       h('span', { class: 'ov-kicker' }, 'Object view'), this.ovLabel,
       h('button', { class: 'ov-close', title: 'Exit object view', html: icons.close, onclick: () => this.setObjectView(null) }));
     const viewMode = h('div', { class: 'view-mode', role: 'group', 'aria-label': 'View mode' },
-      h('button', { class: 'vm-btn active', 'aria-pressed': 'true' }, '2D'),
-      h('button', { class: 'vm-btn', 'aria-pressed': 'false', onclick: () => toast('3D view comes in a later version') }, '3D'));
+      ...(this.vmBtns = [h('button', { class: 'vm-btn active', 'aria-pressed': 'true', onclick: () => void this.setView3D(false) }, '2D'),
+        h('button', { class: 'vm-btn', 'aria-pressed': 'false', title: 'Look around the scene and arrange 3D objects', onclick: () => void this.setView3D(true) }, '3D')]));
     this.stageWrap = h('div', { class: 'stage-wrap' }, this.stage, this.zoomLabel, exitEV, ovBar, viewMode, this.lassoBar, this.xfNote, sheetBtn);
 
     // objects panel
@@ -1237,6 +1246,59 @@ export class Editor {
   /** The view moved: redraw, and once it rests draw it sharp again (see `snap`). */
   private viewMoved() { this.requestRender(undefined, true); }
 
+  // ---------- 3D ----------
+  private v3: View3D | null = null;
+  private vmBtns: HTMLElement[] = [];
+  /** Joint of the selected Dummy being posed. */
+  joint: string | null = null;
+
+  async setView3D(on: boolean) {
+    if (on === !!this.v3) return;
+    if (on) {
+      if (this.playing) this.stopPlay();
+      this.finishPoints(); this.dropFloating();
+      try {
+        const [e, m] = await Promise.all([load3D(), import('./view3d')]);
+        if (this.v3 || !this.stageWrap.isConnected) return;
+        const ed = this;
+        this.v3 = new m.View3D({
+          get root() { return ed.root; }, get selectedId() { return ed.selectedId; }, meta: this.meta,
+          get joint() { return ed.joint; }, set joint(j) { ed.joint = j; },
+          flatPicture: (scale) => {
+            const c = new OffscreenCanvas(Math.max(1, Math.round(this.meta.width * scale)), Math.max(1, Math.round(this.meta.height * scale)));
+            new Renderer().render(c.getContext('2d')!, new DOMMatrix().scale(scale, scale), c.width, c.height, this.root, { ...this.env(), exporting: false, clipToCanvas: true, flat: true });
+            return c;
+          },
+          surfacePicture: (o) => surfacePicture(o, this.env()),
+          pick: (id) => { this.selectedId = id; this.renderPanel(); },
+          isLocked: (o) => !!this.lockedBy(o),
+          commit: (before, label) => this.pushTreeStep(before, label),
+        }, e, this.stageWrap);
+      } catch { toast('3D could not start on this device'); return; }
+    } else { this.v3!.destroy(); this.v3 = null; this.requestRender(); }
+    this.vmBtns.forEach((b, i) => { b.classList.toggle('active', (i === 1) === on); b.setAttribute('aria-pressed', String((i === 1) === on)); });
+  }
+
+  /** The 3D object whose surface this object is on, if any. */
+  private surfaceOf(o: Obj): Obj | null {
+    for (let c = findParent(this.root, o.id); c; c = findParent(this.root, c.id)) if (is3D(c)) return is3D(o) ? null : c;
+    return null;
+  }
+  /** A place on the screen (canvas coordinates) as a place on a 3D object's own picture; null = beside it. */
+  private toSurface(host: Obj, d: { x: number; y: number }): DOMPoint | null {
+    const q = get3D()?.hit(host, this.meta.width, this.meta.height, d.x, d.y), s = surfaceSize(host);
+    return q ? new DOMPoint(q.u * s.w, q.v * s.h) : null;
+  }
+  /** Surface pixels per canvas pixel around a place, so the pen looks as thick as it says. */
+  private surfaceDensity(host: Obj, d: { x: number; y: number }, q: DOMPoint): number {
+    let k = 0;
+    for (const [dx, dy] of [[4, 0], [-4, 0], [0, 4], [0, -4]]) {
+      const v = this.toSurface(host, { x: d.x + dx, y: d.y + dy });
+      if (v) { const l = Math.hypot(v.x - q.x, v.y - q.y) / 4; if (l < 12 && (!k || l < k)) k = l; }
+    }
+    return Math.max(0.1, Math.min(8, k || 1));
+  }
+
   /** While the view moves on a heavy document, the last picture can stand in for a new one. */
   private canMoveSnap(): boolean {
     const s = this.snap;
@@ -1255,13 +1317,13 @@ export class Editor {
   private effectPad(): number {
     let pad = 0;
     const scale = Math.hypot(this.view.a, this.view.b) * (devicePixelRatio || 1);
-    walk(this.root, (x) => { if (x.type === 'effect' && x.visible) pad += effectReach(x, scale); });
+    walk(this.root, (x) => { if (!x.visible) return; if (x.type === 'effect') pad += effectReach(x, scale); else if (x.type === 'material' || x.type === 'particle' || is3D(x)) pad = Infinity; });
     return pad;
   }
 
   /** Screen area (device pixels) for a box in an object's coordinates; undefined = redraw everything. */
   private areaOf(o: Obj, b: Area | null): Area | undefined {
-    if (!b || !(b.x1 >= b.x0) || this.playing || this.exportView) return undefined;
+    if (!b || !(b.x1 >= b.x0) || this.playing || this.exportView || this.surfaceOf(o)) return undefined;
     const pad = this.effectPad() + 3;
     if (pad === Infinity) return undefined;
     const m = this.deviceView();
@@ -1273,6 +1335,8 @@ export class Editor {
   }
 
   private draw(part: Area | null = null, quick = false) {
+    if (this.paged) this.frames.forEach((f, i) => frameClock.set(f.layers, this.anim ? i / this.fps : 0));
+    this.v3?.refresh();
     const ctx = this.stage.getContext('2d')!;
     const dpr = devicePixelRatio || 1;
     const w = this.stage.width, hh = this.stage.height;
@@ -1642,7 +1706,7 @@ export class Editor {
       ctx.lineDashOffset = 5 * px; ctx.strokeStyle = '#4C8DFF'; ctx.stroke(); ctx.setLineDash([]); ctx.lineDashOffset = 0;
     }
     // outline being drawn for a Shape, Cutout or Line
-    if (this.outlineDraft) {
+    if (this.outlineDraft && !this.surf) {
       const pts = this.outlineDraft.pts;
       ctx.beginPath(); pts.forEach((q, i) => (i ? ctx.lineTo(q.x, q.y) : ctx.moveTo(q.x, q.y)));
       ctx.lineWidth = 2 * px; ctx.strokeStyle = '#4C8DFF'; ctx.stroke();
@@ -1719,7 +1783,7 @@ export class Editor {
   private checker: CanvasPattern | null = null;
 
   private drawSelectionBox(ctx: CanvasRenderingContext2D, scale: number, dpr: number) {
-    const b = this.objBounds(this.selected);
+    const b = this.objBounds(this.surfaceOf(this.selected) ?? this.selected);
     if (!b) return;
     ctx.lineWidth = 1.5 * dpr / scale;
     ctx.setLineDash([6 * dpr / scale, 4 * dpr / scale]);
@@ -1731,7 +1795,7 @@ export class Editor {
   /** Bounds of drawn pixels of an object's drawings (approximate, tile-based). */
   objBounds(o: Obj) {
     let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
-    walk(o, (d) => {
+    walkFlat(o, (d) => {
       if (d.type !== 'drawing') {
         const ob = this.ownBounds(d);
         if (ob) { x0 = Math.min(x0, ob.x0); y0 = Math.min(y0, ob.y0); x1 = Math.max(x1, ob.x1); y1 = Math.max(y1, ob.y1); }
@@ -1783,13 +1847,18 @@ export class Editor {
     this.requestRender();
   }
 
+  /** The eraser is greyed out while it can't do anything. */
+  private eraserState() { const s = this.selected; this.toolBtns.eraser?.classList.toggle('dim', s.type !== 'drawing' && !ERASABLE.includes(s.type)); }
+
   private refreshTools() {
+    if (!this.colorBtn) return; // a pen tip finished loading before the editor is on screen
     const t = this.settings.tool;
     for (const [k, b] of Object.entries(this.toolBtns)) if (k !== 'objectView') b.classList.toggle('active', k === t);
     this.toolBtns.pen.innerHTML = (icons as Record<string, string>)[this.brush().icon] ?? icons.brush;
     const caret = '<svg class="caret" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round"><path d="M6 9l6 6 6-6"/></svg>';
     this.shapeBtn.innerHTML = icons[this.settings.shape] + caret + (this.settings.straighten.on || this.settings.clean.on
       ? `<span class="tb-dot" title="${[this.settings.straighten.on && 'Straighten every stroke', this.settings.clean.on && 'Clean curves'].filter(Boolean).join(' and ')} on"></span>` : '');
+    this.eraserState();
     this.symBtn.classList.toggle('on', this.settings.symmetry.mode !== 'off');
     this.symBtn.innerHTML = this.settings.symmetry.mode === 'radial' ? icons.radial : icons.symmetry;
     this.perBtn.classList.toggle('on', this.settings.perspective.mode !== 0);
@@ -2160,6 +2229,8 @@ export class Editor {
     else if (e.pointerType === 'pen' && (e.buttons & 2)) tool = 'picker';
 
     if (tool === 'picker') { this.pickColor(d.x, d.y); return; }
+    const host = this.surfaceOf(this.selected);
+    if (host && tool !== 'move') { this.surfaceDown(e, host, tool, d); return; }
     if (tool === 'move') { this.startMove(e, d); return; }
     if (tool === 'lasso') { this.lassoDown(e, d); return; }
     if (tool === 'fill') { this.fillDrag = { pointerId: e.pointerId, start: d, cur: d }; return; }
@@ -2220,9 +2291,10 @@ export class Editor {
     if (!def.custom && tint) def = { ...def, tint: tint.on, tintAmount: tint.amount };
     // Even line thickness: every line of this Drawing is exactly as thick as the pen says
     if (o.props?.even && !erase) def = { ...def, sizePressure: 0, sizeJitter: 0 };
+    const onIt = !!this.surfaceOf(o), scaled = (s: PenSettings) => { if (onIt) s.size *= this.surfScale; return s; };
     const stroke = new Stroke(
       def,
-      erase ? { ...this.settings.eraser } : { ...this.penSettings(def) },
+      scaled(erase ? { ...this.settings.eraser } : { ...this.penSettings(def) }),
       mask ? '#000000' : this.settings.color,
       {
         layer, beforeTouch: (key, existed) => { if (!before.has(key)) before.set(key, existed ? snapshotBefore(layer.tiles.get(key)!) : null); },
@@ -2235,6 +2307,7 @@ export class Editor {
 
   /** Snapshot of the picture (visible part of the working area) for the shadow and light pens. */
   private belowSampler(o: Obj): (x: number, y: number, r: number) => [number, number, number] | null {
+    if (this.surfaceOf(o)) return () => null;
     const env = this.envNoStroke();
     const wr = workRect(env);
     const r = this.stage.getBoundingClientRect();
@@ -2265,6 +2338,50 @@ export class Editor {
     };
   }
 
+  /** Pen down while the selected object is on the surface of a 3D object. */
+  private surfaceDown(e: PointerEvent, host: Obj, tool: Tool, d: DOMPoint) {
+    if (!get3D()) { toast('3D is still loading, try again in a moment'); return; }
+    if (tool === 'lasso' || (tool === 'shape' && this.settings.shape === 'points')) { toast('This tool only works on the flat canvas, not on a 3D surface'); return; }
+    const q = this.toSurface(host, d);
+    if (!q) { toast(`Draw on “${host.name}”: its surface is the paper for this object`); return; }
+    this.surfScale = this.surfaceDensity(host, d, q);
+    this.surf = { pointerId: e.pointerId, host, n: this.history.size, erase: tool === 'eraser', last: q, screen: d };
+    if (tool === 'fill') { this.fillAt(q, q); this.surf = null; return; }
+    if (this.outlineFor && (tool === 'pen' || tool === 'shape')) { this.outlineDown(e, q); return; }
+    if (tool === 'shape') { if (this.startStroke(e, false, q, true)) this.shapeDraft = { start: q }; else this.surf = null; return; }
+    if (!this.startStroke(e, tool === 'eraser', q)) this.surf = null;
+  }
+  private surf: { pointerId: number; host: Obj; n: number; erase: boolean; last: DOMPoint; screen: { x: number; y: number } } | null = null;
+  private surfScale = 1;
+
+  private surfaceMove(e: PointerEvent) {
+    const s = this.surf!, size = surfaceSize(s.host);
+    const evs = (e.getCoalescedEvents?.() || []).length ? e.getCoalescedEvents() : [e];
+    for (const ev of this.shapeDraft || this.outlineDraft ? [e] : evs) {
+      const l = this.local(ev), d = this.toDoc(l.x, l.y), q = this.toSurface(s.host, d);
+      if (this.outlineDraft) { if (q) this.outlineDraft.pts.push({ x: q.x, y: q.y }); continue; }
+      if (this.shapeDraft) { const o = findObj(this.root, this.stroke!.objId); if (q && o) this.stroke!.stroke.replay(this.shapePath(this.shapeDraft.start, q, o)); continue; }
+      // off the edge, or over a seam to another part of the picture: this piece of the line ends here
+      const far = q && Math.hypot(q.x - s.last.x, q.y - s.last.y) > Math.max(size.w / 24, Math.hypot(d.x - s.screen.x, d.y - s.screen.y) * this.surfScale * 4);
+      if (this.stroke && (!q || far)) this.endStroke(false);
+      if (!q) continue;
+      if (!this.stroke) { this.surfScale = this.surfaceDensity(s.host, d, q); if (!this.startStroke(ev, s.erase, q)) { this.surf = null; return; } this.stroke!.pointerId = e.pointerId; } else {
+        const o = findObj(this.root, this.stroke.objId.split('~')[0])!;
+        this.stroke.stroke.add(q.x - o.x, q.y - o.y, this.pressure(ev));
+      }
+      s.last = q; s.screen = d;
+    }
+    this.requestRender();
+  }
+  private surfaceUp(cancel: boolean) {
+    const s = this.surf!;
+    this.surf = null;
+    if (this.outlineDraft) this.outlineUp(cancel);
+    if (this.stroke) this.endStroke(cancel);
+    // a line over several sides is one step to undo
+    if (this.history.size - s.n > 1) this.history.merge(this.history.size - s.n, s.erase ? 'Erase' : 'Stroke');
+  }
+
   private startStroke(e: PointerEvent, erase: boolean, d: DOMPoint, shape = false): boolean {
     const mask = erase && ERASABLE.includes(this.selected.type);
     const o = mask ? this.selected : this.paintTarget(erase ? 'erase on' : 'draw on');
@@ -2288,10 +2405,13 @@ export class Editor {
       return;
     }
     const d = this.toDoc(p.x, p.y);
+    if (this.surf && e.pointerId === this.surf.pointerId) { this.surfaceMove(e); return; }
     if (this.handleDrag && e.pointerId === this.handleDrag.pointerId) { this.dragHandle(d); return; }
     if (this.xform && e.pointerId === this.xform.pointerId) { this.xformMove(d, e.shiftKey); return; }
     if (this.moveDrag && e.pointerId === this.moveDrag.pointerId) {
-      const dx = Math.round(d.x - this.moveDrag.start.x), dy = Math.round(d.y - this.moveDrag.start.y);
+      const at = this.moveDrag.host ? this.toSurface(this.moveDrag.host, d) : d;
+      if (!at) return;
+      const dx = Math.round(at.x - this.moveDrag.start.x), dy = Math.round(at.y - this.moveDrag.start.y);
       if (Math.abs(dx) + Math.abs(dy) > 2) this.moveDrag.moved = true;
       for (const it of this.moveDrag.objs) { it.o.x = it.x + dx; it.o.y = it.y + dy; }
       this.requestRender();
@@ -2330,6 +2450,7 @@ export class Editor {
   private onUp(e: PointerEvent, cancel = false) {
     if (e.pointerType === 'touch') { this.touchUp(e); return; }
     if (this.pan && e.pointerId === this.pan.pointerId) { this.pan = null; return; }
+    if (this.surf && e.pointerId === this.surf.pointerId) { this.surfaceUp(cancel); return; }
     if (this.handleDrag && e.pointerId === this.handleDrag.pointerId) {
       const hd = this.handleDrag; this.handleDrag = null;
       if (hd.before) this.pushTreeStep(hd.before, hd.kind === 'pt' ? 'Move point' : 'Move handle');
@@ -2367,7 +2488,7 @@ export class Editor {
       const sv = this.settings.straighten;
       straightened = st.stroke.straighten({
         snapAngle: sv.snapAngle, leaveCurves: sv.leaveCurves, curveLimit: 0.08, taper: sv.taper,
-        snapTo: this.settings.perspective.mode ? (a, b) => this.snapToVanishing(a, b, o) : undefined,
+        snapTo: this.settings.perspective.mode && !this.surfaceOf(o) ? (a, b) => this.snapToVanishing(a, b, o) : undefined,
       });
     }
     if (!wasShape && !mask && !st.stroke.erase && !straightened && this.settings.clean.on) st.stroke.clean(this.settings.clean.amount, this.settings.clean.keepCorners);
@@ -2404,7 +2525,7 @@ export class Editor {
   /** Extra copies of each dab for the current symmetry, in the Drawing's own coordinates. */
   private mirrorsFor(o: Obj): DOMMatrix[] {
     const sy = this.settings.symmetry;
-    if (sy.mode === 'off') return [];
+    if (sy.mode === 'off' || this.surfaceOf(o)) return [];
     const c = { x: this.symCenter.x - o.x, y: this.symCenter.y - o.y };
     if (sy.mode === 'line') {
       return [new DOMMatrix().translate(c.x, c.y).rotate(sy.angle).scale(1, -1).rotate(-sy.angle).translate(-c.x, -c.y)];
@@ -2420,7 +2541,7 @@ export class Editor {
     // handles of the selected object: control points, gradient ends, hatching centre
     const so = this.selected, sp = so.props ?? {};
     if (!this.exportView) out.push(...this.xformHandles());
-    if (!this.lockedBy(so) && !this.exportView && this.settings.tool !== 'eraser' && !(this.settings.tool === 'move' && out.length)) {
+    if (!this.lockedBy(so) && !this.exportView && !this.surfaceOf(so) && this.settings.tool !== 'eraser' && !(this.settings.tool === 'move' && out.length)) {
       if (PATH_TYPES.includes(so.type)) { let i = 0; for (const l of outlineLoops(sp)) for (const q of l) out.push({ kind: 'pt', index: i++, x: q.x + so.x, y: q.y + so.y }); }
       if (so.type === 'gradient') {
         out.push({ kind: 'g0', index: 0, x: (sp.x0 ?? 0) + so.x, y: (sp.y0 ?? 0) + so.y });
@@ -2589,12 +2710,13 @@ export class Editor {
     }
     const o = this.paintTarget('fill');
     if (!o) return;
-    const env = this.envNoStroke();
-    const wr = workRect(env);
+    const host = this.surfaceOf(o), env = this.envNoStroke();
+    const side = host?.type === 'mesh' && (host.props?.form ?? 'cube') === 'cube' ? 512 : 0; // one side of a cube at a time
+    const wr = side ? { x: Math.floor(start.x / side) * side, y: Math.floor(start.y / side) * side, w: side, h: side } : host ? { x: 0, y: 0, ...surfaceSize(host) } : workRect(env);
     const w = Math.round(wr.w), hh = Math.round(wr.h);
     const c = new OffscreenCanvas(w, hh);
     const ctx = c.getContext('2d', { willReadFrequently: true })!;
-    new Renderer().render(ctx, new DOMMatrix().translate(-wr.x, -wr.y), w, hh, this.root,
+    if (host) { const pic = surfacePicture(host, this.env()); if (pic) ctx.drawImage(pic, -wr.x, -wr.y); } else new Renderer().render(ctx, new DOMMatrix().translate(-wr.x, -wr.y), w, hh, this.root,
       { ...env, exporting: false, clipToCanvas: false, stroke: null });
     const img = ctx.getImageData(0, 0, w, hh);
     const f = this.settings.fill;
@@ -2622,6 +2744,49 @@ export class Editor {
   }
 
   /** A Shape inside a Drawing that covers one of its areas, behind the lines. */
+  private async importModel(o: Obj) {
+    const [f] = await pickFiles('.glb,.gltf,.obj');
+    if (!f) return;
+    if (f.size > 8e6) { toast('That model is too big (at most 8 MB). Try a lighter one.'); return; }
+    const src = await new Promise<string>((ok, no) => { const r = new FileReader(); r.onload = () => ok(r.result as string); r.onerror = no; r.readAsDataURL(f); });
+    try { await (await load3D()).model(src); } catch { toast('This model can’t be opened. A .glb file works best (a .gltf must have everything in one file).'); return; }
+    this.change('Import model', () => { const t = findObj(this.root, o.id)!; t.props = { ...t.props, form: 'model', src, file: f.name.replace(/\.\w+$/, '').slice(0, 32) }; });
+  }
+
+  /** Pose and body of a Dummy. */
+  private dummyParams(o: Obj, box: HTMLElement) {
+    const P = o.props!, line = (t: string, e: HTMLElement) => box.append(h('div', { class: 'param-line' }, h('span', {}, t), e));
+    const pose = h('select', { class: 'param-select' }, h('option', { value: '' }, 'Choose…'), ...Object.entries(POSES).map(([k, v]) => h('option', { value: k }, v.name)));
+    pose.addEventListener('change', () => { if (pose.value) this.change('Pose', () => { Object.assign(o.props!, poseProps(pose.value)); }); });
+    line('Pose', pose);
+    if (!JOINTS.some((j) => j[0] === this.joint)) this.joint = 'head';
+    const js = h('select', { class: 'param-select' }, ...JOINTS.map(([k, n]) => h('option', { value: k, selected: k === this.joint }, n)));
+    js.addEventListener('change', () => { this.joint = js.value; this.renderPanel(); this.requestRender(); });
+    line('Joint', js);
+    const key = 'j_' + this.joint;
+    ['Bend', 'Twist', 'Sideways'].forEach((n, i) => {
+      const with_ = (v: number) => { const a = [...(P[key] ?? [0, 0, 0])]; a[i] = v; return a; };
+      box.append(slider(n, Math.round((P[key] ?? [0, 0, 0])[i]), -180, 180, 1, (v) => { P[key] = with_(v); this.requestRender(); }, (v) => v + '°',
+        (v, v0) => { P[key] = with_(v0); this.change(n, () => { P[key] = with_(v); }); }));
+    });
+    const body: [string, string, number, number, number, (v: number) => string][] = [
+      ['Heads tall', 'heads', 7.5, 2, 10, (v) => v.toFixed(1)], ['Shoulders', 'shoulders', 1, 0.5, 1.8, pc], ['Arms', 'arms', 1, 0.5, 1.6, pc], ['Forearms', 'forearm', 1, 0.6, 1.5, pc],
+      ['Legs', 'legs', 1, 0.5, 1.35, pc], ['Hands', 'hand', 1, 0.5, 2, pc], ['Thickness', 'build', 1, 0.5, 2.2, pc]];
+    for (const [n, k, d, a, b, f] of body) box.append(slider(n, P[k] ?? d, a, b, 0.05, (v) => { P[k] = v; this.requestRender(); }, f, (v, v0) => { P[k] = v0; this.change(n, () => { P[k] = v; }); }));
+    const saved: Record<string, Record<string, number>> = JSON.parse(localStorage.getItem('sketchapp.bodies') || '{}');
+    const all: Record<string, Record<string, number>> = { Adult: {}, Child: { heads: 5, legs: 0.88, shoulders: 0.85 }, Cartoon: { heads: 3, legs: 0.7, hand: 1.4, build: 1.3 }, Hero: { heads: 8.5, shoulders: 1.35, build: 1.3 }, ...saved };
+    const bs = h('select', { class: 'param-select' }, h('option', { value: '' }, 'Choose…'), ...Object.keys(all).map((k) => h('option', { value: k }, k)));
+    bs.addEventListener('change', () => { const v = all[bs.value]; if (v) this.change('Body', () => { for (const q of body) o.props![q[1]] = v[q[1]] ?? q[2]; }); });
+    line('Body', bs);
+    box.append(h('button', { class: 'btn small full', onclick: async () => {
+      const n = await prompt('Save body', 'My body', 'Save');
+      if (!n) return;
+      saved[n] = Object.fromEntries(body.map((q) => [q[1], P[q[1]] ?? q[2]]));
+      localStorage.setItem('sketchapp.bodies', JSON.stringify(saved));
+      this.renderPanel();
+    } }, 'Save these proportions…'));
+  }
+
   private areaShape(d: Obj, out: { points: { x: number; y: number }[]; more: { x: number; y: number }[][] }): Obj {
     const names = new Set(d.children.map((c) => c.name));
     let i = 1;
@@ -2994,7 +3159,7 @@ export class Editor {
       const b = boxOf(all), pad = 14 / this.viewScale();
       return { x0: b.x0 + o.x - pad, y0: b.y0 + o.y - pad, x1: b.x1 + o.x + pad, y1: b.y1 + o.y + pad };
     }
-    if (this.settings.tool !== 'move' || this.lockedBy(o) || ['canvas', 'color', 'effect', 'camera', 'video', 'sound', 'transition'].includes(o.type)) return null;
+    if (this.settings.tool !== 'move' || this.lockedBy(o) || ['canvas', 'color', 'effect', 'material', 'particle', 'lighting', 'camera', 'video', 'sound', 'transition'].includes(o.type) || this.surfaceOf(o)) return null;
     if (this.xform?.target === 'obj') {
       const { box: b, m } = this.xform;
       return boxOf([[b.x0, b.y0], [b.x1, b.y0], [b.x0, b.y1], [b.x1, b.y1]].map(([x, y]) => new DOMPoint(x, y).matrixTransform(m)));
@@ -3003,7 +3168,7 @@ export class Editor {
     if (this.boundsMemo?.key === key) return this.boundsMemo.box;
     let b: Area | null = null;
     const add = (q: Area | null) => { if (q) b = b ? { x0: Math.min(b.x0, q.x0), y0: Math.min(b.y0, q.y0), x1: Math.max(b.x1, q.x1), y1: Math.max(b.y1, q.y1) } : { ...q }; };
-    walk(o, (c) => {
+    walkFlat(o, (c) => {
       if (c.type === 'drawing') { const l = this.layers.get(c.id), q = l && layerBounds(l); if (q) add({ x0: q.x0 + c.x, y0: q.y0 + c.y, x1: q.x1 + c.x, y1: q.y1 + c.y }); } else add(this.ownBounds(c));
     });
     // fills have no size of their own: the canvas stands in for it
@@ -3025,7 +3190,7 @@ export class Editor {
     const box = this.xformBox();
     if (!box) return;
     const o = this.selected, ids = new Set<string>();
-    walk(o, (c) => ids.add(c.id));
+    walkFlat(o, (c) => ids.add(c.id));
     const target = this.floating ? 'lasso' : this.settings.tool === 'lasso' && this.ptSel ? 'points' : 'obj';
     this.xform = {
       pointerId, kind, target, box, start: { x: d.x, y: d.y }, m: new DOMMatrix(), ids, t0: this.floating?.t,
@@ -3118,8 +3283,10 @@ export class Editor {
     const before = cloneObj(this.root), sel = this.selectedId, n = this.history.size;
     const k = Math.sqrt(Math.abs(T.a * T.d - T.b * T.c)), r = (v: number) => Math.round(v * 1000) / 1000;
     const swaps: { id: string; old: TileLayer; neu: TileLayer }[] = [];
-    walk(this.selected, (o) => {
-      if (['canvas', 'camera', 'video', 'sound', 'transition'].includes(o.type)) return;
+    walkFlat(this.selected, (o) => {
+      if (is3D(o)) { get3D()?.apply(o, T); return; }
+      if (o.type === 'lighting') { const q = new DOMPoint(o.x, o.y).matrixTransform(T); o.x = Math.round(q.x); o.y = Math.round(q.y); return; }
+      if (['canvas', 'particle', 'material', 'camera', 'video', 'sound', 'transition'].includes(o.type)) return;
       const P = new DOMMatrix().translate(o.x, o.y), own = P.inverse().multiply(T).multiply(P), p = o.props;
       const at = (q: { x: number; y: number }) => { const v = new DOMPoint(q.x, q.y).matrixTransform(own); return { x: Math.round(v.x * 10) / 10, y: Math.round(v.y * 10) / 10 }; };
       const ox = o.x, oy = o.y;
@@ -3223,22 +3390,24 @@ export class Editor {
   // Move tool: tap selects the object under the pen; drag moves the selected object.
   private startMove(e: PointerEvent, d: DOMPoint) {
     const insideCam = (() => {
+      if (this.selected.type === 'lighting') return Math.hypot(d.x - this.selected.x, d.y - this.selected.y) < Math.max(24, 30 / this.viewScale());
       if (this.selected.type !== 'camera') return false;
       const r = cameraRect(this.selected, this.meta.width, this.meta.height);
       const p = new DOMPoint(d.x - r.cx, d.y - r.cy).matrixTransform(new DOMMatrix().rotate(-r.rot));
       return Math.abs(p.x) <= r.w / 2 && Math.abs(p.y) <= r.h / 2;
     })();
     const hit = insideCam ? null : this.hitTest(d.x, d.y);
-    if (hit && hit.id !== this.selectedId && !this.isInside(hit, this.selected)) {
+    const on = this.surfaceOf(this.selected), at = on && hit === on ? this.toSurface(on, d) : null;
+    if (hit && !at && hit.id !== this.selectedId && !this.isInside(hit, this.selected)) {
       this.selectedId = hit.id;
       this.renderPanel();
     }
     const o = this.selected;
     if (this.lockedBy(o)) { toast(`“${this.lockedBy(o)!.name}” is locked`); this.requestRender(); return; }
     const objs: { o: Obj; x: number; y: number }[] = [];
-    walk(o, (c) => { if (c.type !== 'canvas' && c.type !== 'effect') objs.push({ o: c, x: c.x, y: c.y }); });
+    walkFlat(o, (c) => { if (!['canvas', 'effect', 'material'].includes(c.type)) objs.push({ o: c, x: c.x, y: c.y }); });
     if (!objs.length) { this.requestRender(); return; }
-    this.moveDrag = { pointerId: e.pointerId, start: d, objs, moved: false, before: cloneObj(this.root) };
+    this.moveDrag = { pointerId: e.pointerId, start: at ?? d, host: at ? on! : undefined, objs, moved: false, before: cloneObj(this.root) };
     this.requestRender();
   }
 
@@ -3258,10 +3427,18 @@ export class Editor {
   /** Topmost visible Drawing with paint at a document point. */
   hitTest(x: number, y: number): Obj | null {
     const order: Obj[] = [];
-    walk(this.root, (o) => { if (['drawing', 'text', 'image', 'shape', 'cutout', 'line', 'video'].includes(o.type) && o.visible) order.push(o); });
+    walkFlat(this.root, (o) => { if (is3D(o) && o.visible) order.push(o); if (['drawing', 'text', 'image', 'shape', 'cutout', 'line', 'video'].includes(o.type) && o.visible) order.push(o); });
     const probe = new OffscreenCanvas(1, 1).getContext('2d')!;
     for (let i = order.length - 1; i >= 0; i--) {
       const o = order[i];
+      if (is3D(o)) {
+        // of 3D objects over each other, the nearest one
+        const e = get3D(); let best: Obj | null = null, near = Infinity;
+        for (let j = i; j >= 0 && is3D(order[j]); j--) { const q = e?.hit(order[j], this.meta.width, this.meta.height, x, y); if (q && q.dist < near) { near = q.dist; best = order[j]; } }
+        if (best) return best;
+        while (i > 0 && is3D(order[i - 1])) i--;
+        continue;
+      }
       if (o.type !== 'drawing') {
         const b = this.ownBounds(o);
         if (!b || x < b.x0 || y < b.y0 || x > b.x1 || y > b.y1) continue;
@@ -3419,6 +3596,7 @@ export class Editor {
     const preview = this.previewEl(o);
     const tags: HTMLElement[] = [];
     if (o.locked) tags.push(h('span', { class: 'row-tag lock', html: icons.lock, title: 'Locked' }));
+    if (o.ignoreParentHide) tags.push(h('span', { class: 'row-tag pin', html: icons.pinned, title: 'Cannot be hidden by parent' }));
     if (o.reference) tags.push(h('span', { class: 'row-tag ref', html: icons.ref, title: 'Reference: not exported' }));
     if (this.solo && this.solo.has(o.id) && [...this.solo][this.solo.size - 1] === o.id) tags.push(h('span', { class: 'row-tag solo' }, 'Solo'));
     const name = h('span', { class: 'row-name' }, o.name);
@@ -3446,7 +3624,7 @@ export class Editor {
 
   /** Shapes, Cutouts and Lines whose outline helps right now: the selected one and those above the selection. */
   private outlineObjs(): Obj[] {
-    if (this.exportView) return [];
+    if (this.exportView || this.surfaceOf(this.selected)) return [];
     const out: Obj[] = [];
     let c: Obj | null = this.selected;
     while (c) { if (PATH_TYPES.includes(c.type)) out.push(c); c = findParent(this.root, c.id); }
@@ -3471,6 +3649,8 @@ export class Editor {
       if (par?.type === 'line' && par.props?.points?.length > 1) { const b = this.ownBounds(par)!, z = p.size || 64; return { x0: b.x0 - z, y0: b.y0 - z, x1: b.x1 + z, y1: b.y1 + z }; }
       return turned(textBounds(p));
     }
+    if (is3D(o)) return get3D()?.bounds(o, this.meta.width, this.meta.height) ?? null;
+    if (o.type === 'lighting') return { x0: o.x - 24, y0: o.y - 24, x1: o.x + 24, y1: o.y + 24 };
     if (o.type === 'image' && p.src) return turned({ x: 0, y: 0, w: p.w || 0, h: p.h || 0 });
     if (o.type === 'video' && p.w) return { x0: o.x, y0: o.y, x1: o.x + p.w, y1: o.y + p.w * (p.vh || 1) / (p.vw || 1) };
     return null;
@@ -3504,7 +3684,7 @@ export class Editor {
     if (stroke.direct) return;
     const regions: Obj[] = [];
     let c = findParent(this.root, o.id);
-    while (c) { if ((c.type === 'shape' || c.type === 'cutout') && (c.props?.points?.length ?? 0) > 2) regions.push(c); c = findParent(this.root, c.id); }
+    while (c && !is3D(c)) { if ((c.type === 'shape' || c.type === 'cutout') && (c.props?.points?.length ?? 0) > 2) regions.push(c); c = findParent(this.root, c.id); }
     if (!regions.length) return;
     for (const [k, t] of stroke.buffer.tiles) {
       const [tx, ty] = parseKey(k);
@@ -3520,14 +3700,17 @@ export class Editor {
   }
 
   /** Default settings for a new object of a type. */
-  private newObjOf(type: ObjType): Obj | null {
-    const W = this.meta.width, H = this.meta.height, col = this.settings.color;
-    const names: Record<string, string> = { drawing: 'Drawing', color: 'Color', group: 'Group', shape: 'Shape', cutout: 'Cutout', line: 'Line', gradient: 'Gradient', image: 'Image', pattern: 'Pattern', noise: 'Noise', text: 'Text', effect: 'Effect', hatching: 'Hatching', fractal: 'Fractal', default: 'Default', camera: 'Camera' };
+  private newObjOf(type: ObjType, host: Obj | null = null): Obj | null {
+    const { w: W, h: H } = host ? surfaceSize(host) : { w: this.meta.width, h: this.meta.height }, col = this.settings.color;
+    const names: Record<string, string> = { drawing: 'Drawing', color: 'Color', group: 'Group', shape: 'Shape', cutout: 'Cutout', line: 'Line', gradient: 'Gradient', image: 'Image', pattern: 'Pattern', noise: 'Noise', material: 'Material', particle: 'Particle', mesh: 'Mesh', plane: 'Plane', dummy: 'Dummy', lighting: 'Light', text: 'Text', effect: 'Effect', hatching: 'Hatching', fractal: 'Fractal', default: 'Default', camera: 'Camera' };
     const o = makeObj(type, this.nextName(names[type] ?? type));
     // a default outline in the middle of what is on screen
     const r = this.stage.getBoundingClientRect();
-    const c = this.toDoc(r.width / 2, r.height / 2);
-    const R = Math.min(W, H) * 0.22;
+    // (or in the middle of the side that faces you, on a 3D surface)
+    const face = host && (this.toSurface(host, host) ?? { x: W / 2, y: H / 2 });
+    const c = face ?? this.toDoc(r.width / 2, r.height / 2), size = Math.round(Math.min(this.meta.width, this.meta.height) * 0.35);
+    const R = Math.min(W, H) * (host ? 0.15 : 0.22);
+    const mid = { x: Math.round(c.x), y: Math.round(c.y) };
     const ring = Array.from({ length: 8 }, (_, i) => ({ x: Math.round(c.x + Math.cos(i * Math.PI / 4) * R), y: Math.round(c.y + Math.sin(i * Math.PI / 4) * R * 0.8) }));
     switch (type) {
       case 'color': o.color = col; break;
@@ -3540,6 +3723,12 @@ export class Editor {
       case 'effect': o.props = { effect: 'bw', amount: 40, size: 12, levels: 4, dither: 'none', groups: 3, coloring: 'greys', threshold: 40, color: '#ff8a3c' }; break;
       case 'text': o.props = { text: 'Text', size: Math.round(H / 8), font: 'sans', color: col, align: 'left', bold: false, italic: false }; o.x = Math.round(c.x - H / 6); o.y = Math.round(c.y - H / 16); break;
       case 'pattern': o.props = { scale: 1 }; break;
+      case 'material': o.props = { preset: 'metal', strength: 1, depth: 60, light: 225 }; break;
+      case 'particle': o.props = { preset: 'snow', from: 'area', seed: 1, ...PARTICLES.snow.p }; break;
+      case 'mesh': Object.assign(o, mid); o.props = { form: 'cube', size, z: Math.round(size * 0.8), rx: 20, ry: -30, rz: 0, sx: 1, sy: 1, sz: 1, color: '#dcdce0' }; break;
+      case 'plane': Object.assign(o, mid); o.props = { w: Math.round(size * 1.4), h: size, z: Math.round(size * 0.5), rx: -35, ry: 0, rz: 0, sx: 1, sy: 1, sz: 1, color: '#ffffff' }; break;
+      case 'dummy': Object.assign(o, mid); o.reference = true; o.props = { size: Math.round(this.meta.height * 0.7), z: Math.round(this.meta.height * 0.2), rx: 0, ry: 0, rz: 0, sx: 1, sy: 1, sz: 1, color: '#d8b283', ...poseProps('stand') }; break;
+      case 'lighting': o.x = Math.round(this.meta.width * 0.25); o.y = Math.round(this.meta.height * 0.15); o.props = { kind: 'sun', strength: 1, ambient: 0.35, soft: 0.4, z: Math.round(Math.max(this.meta.width, this.meta.height) * 0.5), color: '#ffffff' }; break;
       case 'camera': o.props = { w: Math.round(W * 0.8), rot: 0 }; o.name = 'Camera'; break;
       case 'transition': o.props = { kind: 'fadeBlack', length: 6 }; o.name = 'Transition'; break;
     }
@@ -3554,7 +3743,9 @@ export class Editor {
   }
 
   private async addObject(type: ObjType, inside: boolean, found?: { file: File; credit: Credit }) {
-    const o = this.newObjOf(type);
+    const host = is3D({ type } as Obj) || type === 'lighting' ? null : inside && is3D(this.selected) ? this.selected : this.surfaceOf(this.selected);
+    if (is3D({ type } as Obj) || type === 'lighting') await load3D().catch(() => toast('3D could not start on this device'));
+    const o = this.newObjOf(type, host);
     if (!o) return;
     if (found) {
       o.reference = true;
@@ -3566,9 +3757,10 @@ export class Editor {
       const { src, w, h: ih } = await fileToDataUrl(file, 2048);
       if (type === 'pattern') o.props = { src, scale: 1 };
       else {
-        const s = Math.min(1, (this.meta.width * 0.8) / w, (this.meta.height * 0.8) / ih);
+        const A = host ? surfaceSize(host) : { w: this.meta.width, h: this.meta.height }, fill = host?.type === 'plane' || (host && host.props?.form !== 'cube') ? 1 : 0.8;
+        const s = Math.min(host ? 4 : 1, (A.w * fill) / w, (A.h * fill) / ih);
         o.props = { src, w: Math.round(w * s), h: Math.round(ih * s), ...(found ? { credit: found.credit } : {}) };
-        o.x = Math.round((this.meta.width - w * s) / 2); o.y = Math.round((this.meta.height - ih * s) / 2);
+        o.x = Math.round((A.w - w * s) / 2); o.y = Math.round((A.h - ih * s) / 2);
       }
     }
     if (type === 'text') {
@@ -3615,6 +3807,7 @@ export class Editor {
       this.selectedId = o.id;
       if (type === 'drawing') this.layers.set(o.id, new TileLayer());
     });
+    if (type === 'dummy') toast('A Dummy is a drawing aid: it is left out of exports (switch Reference off to keep it)');
     if (PATH_TYPES.includes(type)) {
       this.outlineFor = o.id;
       if (!['pen', 'shape'].includes(this.settings.tool)) this.setTool('pen');
@@ -3725,7 +3918,7 @@ export class Editor {
     }
     if (LOOKS.includes(o.type)) {
       // drawn again only when something about it changed
-      const sig = o.type + '|' + (o.children.find((c) => c.type === 'color')?.color ?? '') + JSON.stringify(o.props ?? {}, (k, v) => k === 'src' ? (v as string)?.length : v);
+      const sig = o.type + '|' + (is3D(o) ? this.treeVersion : '') + (o.children.find((c) => c.type === 'color')?.color ?? '') + JSON.stringify(o.props ?? {}, (k, v) => k === 'src' ? (v as string)?.length : v);
       if (this.lookSig.get(o.id) !== sig) { this.lookSig.set(o.id, sig); this.scheduleThumb(o.id); }
       const url = this.thumbs.get(o.id);
       return h('span', { class: 'row-prev', style: url ? { backgroundImage: `url(${url})` } : {} });
@@ -3738,6 +3931,22 @@ export class Editor {
   /** A small picture of a Shape, Line, Text, Image or fill for the object list. */
   private lookThumb(o: Obj): OffscreenCanvas | null {
     const W = 72, H = 48, c = new OffscreenCanvas(W, H), g = c.getContext('2d')!;
+    if (is3D(o)) {
+      const e = get3D(), b3 = e?.bounds(o, this.meta.width, this.meta.height);
+      if (!e || !b3) { this.lookSig.delete(o.id); return null; }
+      const s3 = Math.min(W / (b3.x1 - b3.x0), H / (b3.y1 - b3.y0)) * 0.95, w = W / s3, hh = H / s3;
+      const pic = e.picture({ objs: [{ ...o, children: o.children.filter((k) => k.type === 'material' || (k.type === 'color' && o.type === 'dummy')) }], lights: [], docW: this.meta.width, docH: this.meta.height,
+        rect: { x: (b3.x0 + b3.x1 - w) / 2, y: (b3.y0 + b3.y1 - hh) / 2, w, h: hh }, px: s3, solid: false, surface: (q) => surfacePicture(q, this.envNoStrokeFull()), stamp: null });
+      g.drawImage(pic, 0, 0); return c;
+    }
+    if (o.type === 'material' || o.type === 'effect') {
+      // a small ball in that material; for an effect, before and after side by side
+      if (o.type === 'material') { g.fillStyle = '#8fa3b8'; g.beginPath(); g.arc(W / 2, H / 2, 21, 0, 6.3); g.fill(); applyMaterial({ ...o, id: o.id + 'th', props: { ...o.props, depth: 18, bands: 40 } }, g, 1, 0, 0, Math.random() + '', () => c); return c; }
+      const half = (x: OffscreenCanvasRenderingContext2D) => { const gr = x.createLinearGradient(0, 0, 0, H); gr.addColorStop(0, '#ff9d5c'); gr.addColorStop(1, '#3f6fd8'); x.fillStyle = gr; x.fillRect(0, 0, 36, H); x.fillStyle = '#ffe27a'; x.beginPath(); x.arc(18, 20, 10, 0, 6.3); x.fill(); };
+      half(g);
+      const a = new OffscreenCanvas(36, H), ag = a.getContext('2d', { willReadFrequently: true })!; half(ag);
+      applyEffect({ ...o, opacity: 1 }, ag, 0.3, 0, 0); g.drawImage(a, 36, 0); return c;
+    }
     const b = FILL_TYPES.includes(o.type) ? { x0: 0, y0: 0, x1: this.meta.width, y1: this.meta.height } : this.ownBounds(o);
     if (!b || !(b.x1 > b.x0) || !(b.y1 > b.y0)) return null;
     if (o.type === 'image' && !getImage(o.props?.src as string)) { this.lookSig.delete(o.id); return null; }
@@ -3843,7 +4052,8 @@ export class Editor {
       ['Draw', [['drawing', 'Drawing'], ['text', 'Text'], ['image', 'Image']]],
       ['Areas', [['shape', 'Shape'], ['cutout', 'Cutout'], ['line', 'Line'], ['group', 'Group']]],
       ['Fills', [['color', 'Color'], ['gradient', 'Gradient'], ['pattern', 'Pattern'], ['noise', 'Noise'], ['hatching', 'Hatching'], ['fractal', 'Fractal']]],
-      ['Changes', [['effect', 'Effect']]],
+      ['Changes', [['effect', 'Effect'], ['material', 'Material'], ['particle', 'Particle']]],
+      ['3D', [['mesh', 'Mesh'], ['plane', 'Plane'], ['dummy', 'Dummy'], ['lighting', 'Lighting']]],
     ];
     if (this.anim) groups.push(['Animation', [['default', 'Default'], ['camera', 'Camera'], ['sound', 'Sound'], ['video', 'Video'], ['transition', 'Transition']]]);
     const canInside = sel.type !== 'canvas' && sel.type !== 'group' && canHaveChildren(sel);
@@ -3863,7 +4073,7 @@ export class Editor {
             h('span', { class: 'mi-ic', html: typeIcon(t, t === 'color' ? this.settings.color : undefined) }), label))),
         title === 'Draw' ? h('button', { class: 'btn small full add-search', title: 'Find a reference picture online (Openverse, Wikimedia Commons, or Google Images in the browser)', onclick: () => { close(); void this.addSearchedImage(inside); } },
           h('span', { class: 'mi-ic', html: icons.search }), 'Search pictures online…') : null)),
-      h('p', { class: 'pm-note' }, '3D objects, Material and Particle come with the 3D view.'),
+      is3D(sel) ? h('p', { class: 'pm-note' }, 'Inside a Mesh or Plane, objects are drawn on its surface.') : null,
     );
     close = popover(anchor, box, 'left');
   }
@@ -3961,6 +4171,7 @@ export class Editor {
 
   // ---------- parameter menu ----------
   private renderParams() {
+    this.eraserState();
     const o = this.selected;
     const box = this.paramBox;
     box.replaceChildren();
@@ -4418,6 +4629,79 @@ export class Editor {
         }
         break;
       }
+      case 'material': {
+        const under = findParent(this.root, o.id), deep = !!under && is3D(under);
+        sel('Preset', 'preset', 'metal', MATERIALS);
+        num('Strength', 'strength', 1, 0, 1, 0.01, pct);
+        if (!deep) {
+          num('Rounding', 'depth', 60, 4, 300, 1, (v) => v + ' px');
+          num('Light from', 'light', 225, 0, 360, 5, (v) => v + '°');
+          if ((P.preset ?? 'metal') === 'metal') num('Reflection size', 'bands', 160, 20, 1000, 5, (v) => v + ' px');
+        }
+        box.append(h('p', { class: 'pm-note' }, deep ? 'Changes the surface of the object it is in. It reacts to Lighting objects.'
+          : 'Changes how its parent looks. Right under the Canvas, Glass makes the canvas see-through.'));
+        break;
+      }
+      case 'particle': {
+        const pr = h('select', { class: 'param-select' }, ...Object.entries(PARTICLES).map(([id, v]) => h('option', { value: id, selected: id === P.preset }, v.name)));
+        pr.addEventListener('change', () => this.change('Particle preset', () => { o.props = { ...P, ...PARTICLES[pr.value].p, preset: pr.value, leave: ['sparks', 'smoke', 'bubbles'].includes(pr.value) }; }));
+        box.append(h('div', { class: 'param-line' }, h('span', {}, 'Preset'), pr));
+        sel('Start from', 'from', 'area', [['area', 'The parent’s area'], ['outline', 'The parent’s outline']]);
+        chk('Can leave its parent', 'leave');
+        if (!o.children.some((c) => c.type !== 'color')) sel('Look', 'look', 'dot', [['dot', 'Dots'], ['soft', 'Soft puffs'], ['streak', 'Streaks'], ['ring', 'Bubbles'], ['leaf', 'Leaves']]);
+        num('How many a second', 'rate', 20, 0.5, 400, 0.5);
+        num('Lifetime', 'life', 5, 0.1, 20, 0.1, (v) => v + ' s');
+        num('Speed', 'speed', 50, 0, 2000, 1, (v) => v + ' px/s');
+        num('Direction', 'dir', 90, 0, 360, 1, (v) => v + '°');
+        num('Spread', 'spread', 30, 0, 360, 1, (v) => v + '°');
+        num('Gravity', 'gravity', 0, -1000, 1000, 1);
+        num('Wind', 'wind', 0, -500, 500, 1);
+        num('Size at the start', 'size', 8, 0, 400, 1, (v) => v + ' px');
+        num('Size at the end', 'size1', 8, 0, 400, 1, (v) => v + ' px');
+        col('Colour at the start', 'c0', '#ffffff'); col('Colour at the end', 'c1', '#ffffff');
+        num('See-through', 'alpha', 1, 0, 1, 0.01, pct);
+        num('Spin', 'spin', 0, 0, 720, 1, (v) => v + '°/s');
+        chk('Fade in and out', 'fade', true);
+        if (this.anim) chk('Start empty', 'fresh');
+        num('Seed', 'seed', 1, 1, 99, 1);
+        box.append(h('p', { class: 'pm-note' }, (this.anim ? 'They move from frame to frame by themselves. ' : 'A still picture shows one frozen moment; the seed picks which. ')
+          + 'Put a Drawing inside to choose what one particle looks like.'));
+        break;
+      }
+      case 'mesh': case 'plane': case 'dummy': {
+        const deg = (v: number) => v + '°', big = Math.max(this.meta.width, this.meta.height), px = (v: number) => Math.round(v) + ' px';
+        if (o.type === 'mesh') {
+          sel('Form', 'form', 'cube', [['cube', 'Cube'], ['sphere', 'Ball'], ['cylinder', 'Cylinder'], ['cone', 'Cone'], ['pyramid', 'Pyramid'], ['torus', 'Ring'], ['capsule', 'Capsule'], ...(P.src ? [['model', P.file || 'Imported model'] as [string, string]] : [])]);
+          btn(P.src ? 'Import another model…' : 'Import a model (GLB, glTF or OBJ)…', () => void this.importModel(o));
+        }
+        if (o.type === 'plane') {
+          num('Width', 'w', 600, 16, big * 2, 1, px); num('Height', 'h', 600, 16, big * 2, 1, px);
+          chk('Paper', 'paper', true); chk('Only from the front', 'oneSided');
+        }
+        if (o.type === 'dummy') this.dummyParams(o, box);
+        if (o.type !== 'plane') num('Size', 'size', 300, 10, big * 2, 1, px);
+        num('In front / behind', 'z', 0, -big, big, 1, (v) => v > 0 ? `${Math.round(v)} px in front` : v < 0 ? `${-Math.round(v)} px behind` : 'On the canvas');
+        num('Tilt', 'rx', 0, -180, 180, 1, deg); num('Turn', 'ry', 0, -180, 180, 1, deg); num('Roll', 'rz', 0, -180, 180, 1, deg);
+        num('Stretch across', 'sx', 1, 0.05, 5, 0.01, pct); num('Stretch up', 'sy', 1, 0.05, 5, 0.01, pct);
+        if (o.type !== 'plane') num('Stretch deep', 'sz', 1, 0.05, 5, 0.01, pct);
+        col(o.type === 'plane' ? 'Paper colour' : 'Colour', 'color', '#dcdce0');
+        chk('Shadows', 'shadows', true);
+        if (o.type !== 'dummy') box.append(h('p', { class: 'pm-note' }, 'Its surface is a canvas: add a Drawing inside it and draw right on it. The 3D button at the top lets you look around.'));
+        break;
+      }
+      case 'lighting': {
+        const big = Math.max(this.meta.width, this.meta.height), k = P.kind ?? 'sun';
+        sel('Type', 'kind', 'sun', [['sun', 'Sun (from far away)'], ['point', 'Lamp (all around)'], ['spot', 'Spotlight']]);
+        num('Strength', 'strength', 1, 0, 4, 0.05, pct);
+        num('Light everywhere', 'ambient', 0.35, 0, 1.5, 0.05, pct);
+        num('Soft shadows', 'soft', 0.4, 0, 1, 0.05, pct);
+        if (k === 'spot') num('Width of the beam', 'angle', 30, 3, 80, 1, (v) => v + '°');
+        num('In front', 'z', big * 0.5, -big, big * 3, 1, (v) => Math.round(v) + ' px');
+        const c = o.children.find((x) => x.type === 'color');
+        if (!c) col('Colour', 'color', '#ffffff');
+        box.append(h('p', { class: 'pm-note' }, 'Lights every 3D object. Move it with the Move tool or in the 3D view. A Color inside it colours the light.'));
+        break;
+      }
       case 'effect': {
         const k = P.effect ?? 'bw';
         const e = h('select', { class: 'param-select' }, ...EFFECTS.map(([id, n]) => h('option', { value: id, selected: id === k }, n)));
@@ -4505,6 +4789,8 @@ export class Editor {
   }
 
   private async exportDialog() {
+    this.syncCur();
+    await ready3D(this.paged ? this.frames.map((f) => f.root) : [this.root]).catch(() => toast('3D could not start, so 3D objects are missing'));
     this.finishPoints();
     this.dropFloating();
     if (this.anim) { await this.animExportDialog(); return; }
@@ -4795,8 +5081,11 @@ export class Editor {
     if (del.length) await store.saveDoc(this.meta, { id: this.meta.id, root: cloneObj(this.root), workMargin: this.margin }, [], del);
   }
 
+  private off3D = () => {};
+
   async exit() {
-    this.offFont();
+    this.offFont(); this.off3D();
+    if (this.v3) { this.v3.destroy(); this.v3 = null; }
     await this.save();
     await this.collectGarbage().catch(() => {});
     this.destroy();

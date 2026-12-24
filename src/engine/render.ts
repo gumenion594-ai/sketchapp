@@ -4,11 +4,15 @@
 // - hiding a parent hides its children, unless a child has "Cannot be hidden by parent"
 // - Reference objects are left out of Export view and exports
 
-import { Obj } from '../model/types';
-import { TileLayer, TILE, parseKey } from './tiles';
+import { Obj, walk } from '../model/types';
+import { TileLayer, TILE, parseKey, layerStamp, tightBounds } from './tiles';
 import type { Stroke } from './brushes';
 import { videoFrame } from './video';
-import { drawLook, drawMask, applyEffect, FILL_TYPES, followsShape, drawShapeRings, textBounds, objMatrix, outlineLoops } from './objects';
+import { drawLook, drawMask, applyEffect, FILL_TYPES, followsShape, drawShapeRings, textBounds, objMatrix, outlineLoops, outlinePath, samplePath, getImage } from './objects';
+import { applyMaterial } from './material';
+import { drawParticles, frameClock, type Source } from './particles';
+import { is3D, get3D, load3D, surfaceSize } from './bridge3d';
+import { onFontLoaded } from './fonts';
 
 type AnyCtx = CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D;
 
@@ -31,6 +35,68 @@ export interface RenderEnv {
   live?: { ids: Set<string>; m: DOMMatrix } | null;
   /** Video objects: which of the video's pictures this frame shows (-1 = none). */
   videoAt?: (o: Obj) => number;
+  /** Leave everything 3D out (surfaces themselves, and the sheet in the 3D view). */
+  flat?: boolean;
+  /** Selected object: the picture of one particle is shown where it is drawn while working on it. */
+  editing?: string;
+}
+
+/** Objects that change everything drawn so far in their parent. */
+const CHANGES = ['effect', 'material'];
+let fonts = 0;
+onFontLoaded(() => { fonts++; });
+const noSrc = (k: string, v: unknown) => k === 'src' && typeof v === 'string' ? v.length + v.slice(-24) : v;
+
+/** Text that is different whenever the picture of these objects could be. */
+function stampOf(objs: Obj[], env: RenderEnv): string {
+  let s = JSON.stringify(objs, noSrc) + fonts + (env.exporting ? 'x' : '');
+  const lay = (id: string) => {
+    const l = env.layers.get(id), st = env.stroke?.objId === id ? env.stroke.stroke : null;
+    if (l?.tiles.size) s += id + layerStamp(l);
+    if (st) s += '~' + st.alpha + layerStamp(st.buffer);
+    if (env.floating?.objId === id) s += env.floating.m.toString();
+  };
+  for (const r of objs) walk(r, (o) => {
+    if (o.type === 'drawing') lay(o.id);
+    lay(eraseId(o.id));
+    if (o.props?.src && o.type !== 'mesh') s += getImage(o.props.src) ? 1 : 0;
+    if (o.type === 'video') s += 'v' + env.videoAt?.(o);
+    if (o.type === 'particle') s += 't' + frameClock.get(env.layers);
+    if (env.live?.ids.has(o.id)) s += env.live.m.toString();
+  });
+  return s;
+}
+
+/** Pictures kept until something in them changes, oldest dropped first. */
+class Kept {
+  private m = new Map<string, OffscreenCanvas>();
+  get(key: string, make: () => OffscreenCanvas) {
+    let c = this.m.get(key);
+    if (c) this.m.delete(key); else c = make();
+    this.m.set(key, c);
+    let sum = 0; for (const x of this.m.values()) sum += x.width * x.height;
+    for (const [k, x] of this.m) { if (sum < 24e6 || this.m.size < 2) break; sum -= x.width * x.height; this.m.delete(k); }
+    return c;
+  }
+}
+const surfaces = new Kept(), sprites = new Kept();
+/** Small tree holding only these objects, as if they were right on a canvas. */
+const holder = (children: Obj[]): Obj => ({ id: 'holder', type: 'canvas', name: '', visible: true, opacity: 1, blend: 'source-over', reference: false, ignoreParentHide: false, x: 0, y: 0, children });
+
+/** The flat picture that wraps around a 3D object, or null when nothing is on it. */
+export function surfacePicture(o: Obj, env: RenderEnv): OffscreenCanvas | null {
+  if (o.type === 'dummy') return null;
+  const kids = o.children.filter((c) => !is3D(c) && c.type !== 'material' && c.type !== 'lighting' && !(env.exporting && c.reference));
+  if (!kids.some((c) => anyShown(c, false))) return null;
+  const { w, h } = surfaceSize(o), p = o.props ?? {};
+  return surfaces.get([o.type, w, h, p.color, p.paper, p.form === 'model' ? !!get3D()?.modelPicture(p.src) : 0, stampOf(kids, env)].join('|'), () => {
+    const c = new OffscreenCanvas(w, h), g = c.getContext('2d')!;
+    if (!(o.type === 'plane' && p.paper === false)) { g.fillStyle = p.color ?? (o.type === 'plane' ? '#ffffff' : '#dcdce0'); g.fillRect(0, 0, w, h); }
+    const own = p.form === 'model' ? get3D()?.modelPicture(p.src) : null;
+    if (own) g.drawImage(own, 0, 0, w, h);
+    new Renderer().render(g, new DOMMatrix(), w, h, holder(kids), { ...env, docW: w, docH: h, margin: 0, marginY: 0, clipToCanvas: true, flat: true });
+    return c;
+  });
 }
 
 /** Layer that holds what the eraser took away from an object that isn't a Drawing. */
@@ -38,6 +104,7 @@ export const eraseId = (id: string) => id + '~e';
 
 /** Children that aren't limited to what their parent draws: they are bounded by the parent's own parent. */
 export function escapes(c: Obj, parent: Obj): boolean {
+  if (c.type === 'particle' && c.props?.leave && !NO_CLIP.includes(parent.type)) return true;
   if (parent.type === 'drawing') return c.type === 'shape' && !!c.props?.area;
   if (parent.type === 'line') return c.type === 'text' || (c.type === 'hatching' && c.props?.mode === 'line');
   return false;
@@ -95,6 +162,8 @@ const TMP = 60;
 
 class Pass {
   private rootLevel = new Set<string>();
+  private lights: Obj[] = [];
+  private solid = false;
   constructor(
     private out: AnyCtx, private m: DOMMatrix, private w: number, private h: number,
     private env: RenderEnv, private vis: { x0: number; y0: number; x1: number; y1: number },
@@ -118,7 +187,18 @@ class Pass {
     buf.clip();
     buf.setTransform(1, 0, 0, 1, 0, 0);
     const hidden = !root.visible;
-    for (const c of root.children) this.node(c, buf, 1, hidden, root, all);
+    if (!env.flat) {
+      const top = (o: Obj, hid: boolean) => { for (const c of o.children) {
+        const on = c.visible && (!hid || c.ignoreParentHide);
+        if (c.type === 'scene' || c.type === 'default') top(c, !on);
+        else if (c.type === 'color' && on && c.opacity > 0.99 && c.blend === 'source-over') this.solid = true;
+      } };
+      top(root, hidden);
+      if (root.children.some((c) => c.type === 'material' && c.visible && ['glass', 'water'].includes(c.props?.preset))) this.solid = false;
+      const go = (o: Obj, hid: boolean) => { if (this.skip(o)) return; const on = o.visible && (!hid || o.ignoreParentHide); if (o.type === 'lighting' && on) this.lights.push(this.moved(o)); o.children.forEach((c) => go(c, !on)); };
+      root.children.forEach((c) => go(c, hidden));
+    }
+    this.kids(root.children, buf, 1, hidden, root, all);
     buf.restore();
     this.composite(this.out, buf.canvas, 1, 'source-over', all);
   }
@@ -195,25 +275,134 @@ class Pass {
 
   private get scale() { return Math.hypot(this.m.a, this.m.b) || 1; }
 
+  /** 3D objects and lights being turned or stretched with the Move tool. */
+  private moved(o: Obj): Obj {
+    const l = this.env.live;
+    if (!l?.ids.has(o.id)) return o;
+    const c = { ...o, props: { ...o.props } };
+    if (is3D(o)) get3D()?.apply(c, l.m); else { const q = new DOMPoint(o.x, o.y).matrixTransform(l.m); c.x = q.x; c.y = q.y; }
+    return c;
+  }
+
+  /** Draws a list of objects. 3D objects next to each other are drawn together, so real depth decides between them. */
+  private kids(list: Obj[], out: AnyCtx, level: number, hidden: boolean, parent: Obj, reg: Region) {
+    let batch: Obj[] = [];
+    const add = (o: Obj, hid: boolean, to: Obj[]) => {
+      if (this.skip(o)) return;
+      const on = o.visible && (!hid || o.ignoreParentHide);
+      if (on) to.push(this.moved(o));
+      for (const c of o.children) if (is3D(c)) add(c, !on, to);
+    };
+    const flush = () => { if (batch.length) this.solids(batch, out, 'source-over'); batch = []; };
+    for (const c of list) {
+      if (!is3D(c)) { if (c.type !== 'lighting') { flush(); this.node(c, out, level, hidden, parent, reg); } continue; }
+      if (this.env.flat) continue;
+      if (c.blend !== 'source-over') { flush(); const one: Obj[] = []; add(c, hidden, one); if (one.length) this.solids(one, out, c.blend); } else add(c, hidden, batch);
+    }
+    flush();
+  }
+
+  private solids(objs: Obj[], out: AnyCtx, blend: GlobalCompositeOperation) {
+    const e = get3D(), env = this.env;
+    if (!e) { void load3D().catch(() => {}); return; }
+    const W = env.docW, H = env.docH, area = env.clipToCanvas ? { x: 0, y: 0, w: W, h: H } : workRect(env);
+    let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+    for (const o of objs) { const b = e.bounds(o, W, H); if (b) { x0 = Math.min(x0, b.x0); y0 = Math.min(y0, b.y0); x1 = Math.max(x1, b.x1); y1 = Math.max(y1, b.y1); } }
+    if (!(x1 > x0)) return;
+    // shadows on the canvas can fall anywhere on it
+    if (this.solid) { x0 = Math.min(x0, 0); y0 = Math.min(y0, 0); x1 = Math.max(x1, W); y1 = Math.max(y1, H); }
+    x0 = Math.floor(Math.max(area.x, x0 - 3)); y0 = Math.floor(Math.max(area.y, y0 - 3)); x1 = Math.ceil(Math.min(area.x + area.w, x1 + 3)); y1 = Math.ceil(Math.min(area.y + area.h, y1 + 3));
+    if (x1 <= x0 || y1 <= y0) return;
+    // the same picture serves for nearby zoom levels while working
+    let px = env.exporting ? this.scale : Math.pow(2, Math.ceil(Math.log2(this.scale) * 2 - 0.01) / 2);
+    const most = env.exporting ? 16e6 : 3e6;
+    if ((x1 - x0) * (y1 - y0) * px * px > most) {
+      const v = this.vis;
+      x0 = Math.max(x0, Math.floor(v.x0)); y0 = Math.max(y0, Math.floor(v.y0)); x1 = Math.min(x1, Math.ceil(v.x1)); y1 = Math.min(y1, Math.ceil(v.y1));
+      if (x1 <= x0 || y1 <= y0) return;
+      px = Math.min(px, Math.sqrt(most / ((x1 - x0) * (y1 - y0))));
+    }
+    px = Math.min(px, 4096 / Math.max(x1 - x0, y1 - y0));
+    const rect = { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
+    const pics = new Map(objs.map((o) => [o.id, surfacePicture(o, env)]));
+    const bare = (o: Obj): Obj => ({ ...o, children: o.children.filter((c) => c.type === 'material' || (c.type === 'color' && (o.type === 'dummy' || o.type === 'lighting'))) });
+    const ids = objs.map((o) => { const s = pics.get(o.id); return s ? picId(s) : 0; }).join();
+    const pic = e.picture({ objs: objs.map(bare), lights: this.lights.map(bare), docW: W, docH: H, rect, px, solid: this.solid, surface: (o) => pics.get(o.id) ?? null, stamp: ids });
+    out.save();
+    out.setTransform(this.m);
+    out.globalCompositeOperation = blend;
+    out.drawImage(pic, rect.x, rect.y, rect.w, rect.h);
+    out.restore();
+  }
+
+  /** Where a Particle's particles start: its parent's area, or the canvas. */
+  private source(o: Obj, parent: Obj): Source {
+    const p = parent.props ?? {}, all = { x: -o.x, y: -o.y, w: this.env.docW, h: this.env.docH }, dx = parent.x - o.x, dy = parent.y - o.y;
+    const box = (b: { x0: number; y0: number; x1: number; y1: number }) => ({ x: b.x0 + dx, y: b.y0 + dy, w: b.x1 - b.x0, h: b.y1 - b.y0 });
+    if (['shape', 'cutout', 'line'].includes(parent.type) && p.points?.length > 1) {
+      const pts = samplePath(p.points, p.smooth ?? 0, parent.type !== 'line', 8).map((q) => ({ x: q.x + dx, y: q.y + dy }));
+      const inside = parent.type === 'shape' ? new Path2D() : undefined;
+      inside?.addPath(outlinePath(p), new DOMMatrix().translate(dx, dy));
+      const b = { x0: Infinity, y0: Infinity, x1: -Infinity, y1: -Infinity };
+      for (const q of pts) { b.x0 = Math.min(b.x0, q.x - dx); b.y0 = Math.min(b.y0, q.y - dy); b.x1 = Math.max(b.x1, q.x - dx); b.y1 = Math.max(b.y1, q.y - dy); }
+      return { ...(parent.type === 'cutout' ? all : box(b)), path: pts, inside, line: parent.type === 'line' };
+    }
+    const b = parent.type === 'drawing' ? drawnBox(this.env.layers.get(parent.id)) : null;
+    const s = b ? box(b) : parent.type === 'text' ? ((t) => ({ x: t.x + dx, y: t.y + dy, w: t.w, h: t.h }))(textBounds(p)) : parent.type === 'image' && p.w ? { x: dx, y: dy, w: p.w, h: p.h } : all;
+    return { ...s, path: [[s.x, s.y], [s.x + s.w, s.y], [s.x + s.w, s.y + s.h], [s.x, s.y + s.h], [s.x, s.y]].map(([x, y]) => ({ x, y })) };
+  }
+
+  /** The picture of one particle, from what is inside the Particle. */
+  private sprite(o: Obj): OffscreenCanvas | null {
+    const kids = o.children.filter((c) => c.visible && !this.skip(c) && !['color', 'particle'].includes(c.type) && !is3D(c));
+    if (!kids.length) return null;
+    const env = { ...this.env, flat: true, stroke: this.env.stroke ?? null }, tree = holder(kids);
+    const c = sprites.get(stampOf(kids, env), () => {
+      const r = workRect(env), b = renderExportArea(tree, env, { x0: r.x, y0: r.y, x1: r.x + r.w, y1: r.y + r.h });
+      if (!b) return new OffscreenCanvas(1, 1);
+      const s = Math.min(2, 256 / Math.max(b.x1 - b.x0, b.y1 - b.y0)), w = Math.max(1, Math.ceil((b.x1 - b.x0) * s)), h = Math.max(1, Math.ceil((b.y1 - b.y0) * s)), k = new OffscreenCanvas(w, h);
+      new Renderer().render(k.getContext('2d')!, new DOMMatrix().scale(s, s).translate(-b.x0, -b.y0), w, h, tree, { ...env, clipToCanvas: false });
+      return k;
+    });
+    return c.width > 1 ? c : null;
+  }
+
   private node(o: Obj, out: AnyCtx, level: number, ancestorHidden: boolean, parent: Obj, reg: Region) {
     if (this.skip(o)) return;
     const shown = o.visible && (!ancestorHidden || o.ignoreParentHide);
-    if (o.type === 'effect') {
+    if (CHANGES.includes(o.type)) {
       // An Effect changes everything drawn so far in its parent (the objects above it in the list).
       if (!shown) return;
       const g = out as OffscreenCanvasRenderingContext2D, e = this.erased(o);
-      if (!e) { applyEffect(o, g, this.scale, this.m.e, this.m.f); return; }
+      const run = () => {
+        if (o.type === 'effect') { applyEffect(o, g, this.scale, this.m.e, this.m.f); return; }
+        const under = parent.type === 'canvas' || NO_CLIP.includes(parent.type) ? parent.children.slice(0, parent.children.indexOf(o) + 1) : [parent];
+        applyMaterial(o, g, this.scale, this.m.e, this.m.f, [this.w, this.h, this.m, stampOf(under, this.env)].join('|'), () => {
+          if (parent.type === 'canvas' || NO_CLIP.includes(parent.type)) return g.canvas;
+          // what is under it may still reach past its parent's outline: the outline decides the shading
+          const cut = this.pool.get(level, this.w, this.h), mask = this.pool.get(level + 1, this.w, this.h);
+          cut.drawImage(g.canvas, 0, 0);
+          this.maskOf(parent, mask);
+          cut.globalCompositeOperation = 'destination-in';
+          cut.drawImage(mask.canvas, 0, 0);
+          cut.globalCompositeOperation = 'source-over';
+          return cut.canvas;
+        });
+      };
+      if (!e) { run(); return; }
+      if (o.type === 'material') level += 2;
       // the erased part keeps the picture as it was before the effect
       const was = this.pool.get(level, this.w, this.h);
       was.drawImage(g.canvas, 0, 0);
       this.applyErase(o, e, was, level + 1, true);
-      applyEffect(o, g, this.scale, this.m.e, this.m.f);
+      run();
       this.applyErase(o, e, g, level + 1);
       this.composite(g, was.canvas, 1, 'lighter', { x: 0, y: 0, w: this.w, h: this.h });
       return;
     }
     const kidsHidden = !shown;
-    const kids = o.children.filter((c) => !this.skip(c));
+    const inPlace = o.type !== 'particle' || (!this.env.exporting && !!this.env.editing && this.env.editing !== o.id && contains(o, this.env.editing));
+    const kids = inPlace ? o.children.filter((c) => !this.skip(c)) : [];
 
     const er = this.erased(o);
 
@@ -225,12 +414,12 @@ class Pass {
     if (!shown && !kids.some((c) => anyShown(c, true))) return;
     const free = kids.filter((c) => escapes(c, o)), inner = free.length ? kids.filter((c) => !free.includes(c)) : kids;
 
-    const group = NO_CLIP.includes(o.type);
+    const group = NO_CLIP.includes(o.type) || o.type === 'particle';
     // An Effect inside works on this object's whole buffer, so nothing may be cropped then.
-    const effect = kids.some((c) => c.type === 'effect');
+    const effect = kids.some((c) => CHANGES.includes(c.type));
     // A plain group (nothing in it mixes with what is around it) needs no buffer of its own.
-    if (group && !effect && !er && (!shown || (o.opacity === 1 && o.blend === 'source-over')) && kids.every((c) => c.blend === 'source-over' || !c.visible)) {
-      for (const c of kids) this.node(c, out, level, kidsHidden, o, reg);
+    if (group && o.type !== 'particle' && !effect && !er && (!shown || (o.opacity === 1 && o.blend === 'source-over')) && kids.every((c) => c.blend === 'source-over' || !c.visible)) {
+      this.kids(kids, out, level, kidsHidden, o, reg);
       return;
     }
     const r = effect ? undefined : group || free.length || this.env.live ? reg : this.regionOf(o, reg);
@@ -239,7 +428,7 @@ class Pass {
 
     const buf = this.pool.get(level, this.w, this.h, r);
     if (shown) this.content(o, buf, 1, 'source-over', parent);
-    for (const c of inner) this.node(c, buf, level + 1, kidsHidden, o, rr);
+    this.kids(inner, buf, level + 1, kidsHidden, o, rr);
     if (!group && inner.length) {
       // children (and effects) only show inside this object's area
       const mask = this.pool.get(level + 1, this.w, this.h, r);
@@ -249,10 +438,14 @@ class Pass {
       buf.globalCompositeOperation = 'source-over';
     }
     if (free.length) {
-      const g = this.pool.get(level + 1, this.w, this.h, r);
-      for (const c of free) this.node(c, g, level + 2, kidsHidden, o, rr);
-      // areas of a Drawing go behind its lines; text and strokes along a Line go on top
-      this.composite(buf, g.canvas, 1, o.type === 'drawing' ? 'destination-over' : 'source-over', rr);
+      // areas of a Drawing go behind its lines; particles, and text and strokes along a Line, go on top
+      for (const behind of [true, false]) {
+        const some = free.filter((c) => (o.type === 'drawing' && c.type === 'shape') === behind);
+        if (!some.length) continue;
+        const g = this.pool.get(level + 1, this.w, this.h, r);
+        for (const c of some) this.node(c, g, level + 2, kidsHidden, o, rr);
+        this.composite(buf, g.canvas, 1, behind ? 'destination-over' : 'source-over', rr);
+      }
     }
     if (er) this.applyErase(o, er, buf, level + 1);
     this.composite(out, buf.canvas, shown ? o.opacity : 1, shown ? o.blend : 'source-over', rr);
@@ -320,6 +513,11 @@ class Pass {
         const w = p.w || bmp.width;
         ctx.drawImage(bmp, 0, 0, w, w * (p.vh || bmp.height) / (p.vw || bmp.width));
       }
+    } else if (o.type === 'particle') {
+      ctx.setTransform(this.pos(o));
+      const tint = o.children.find((c) => c.type === 'color' && c.visible)?.color;
+      const p = o.props ?? {}, t = (frameClock.get(this.env.layers) ?? 0) + (p.fresh ? 0 : (p.life ?? 5) + ((p.seed ?? 1) % 97) * 0.37);
+      drawParticles(tint ? { ...o, props: { ...p, c0: tint, c1: tint } } : o, ctx, this.source(o, parent ?? o), t, this.sprite(o));
     } else if (o.type !== 'drawing') {
       const ar = this.area(o);
       // fills stay inside their area (the canvas for top-level ones)
@@ -383,6 +581,23 @@ class Pass {
     if (straight) ctx.restore();
   }
 }
+
+const BOXES = new WeakMap<TileLayer, { stamp: string; box: ReturnType<typeof tightBounds> }>();
+/** Exact box of what is drawn on a layer, measured again only after a change. */
+function drawnBox(l?: TileLayer) {
+  if (!l) return null;
+  const stamp = layerStamp(l), had = BOXES.get(l);
+  if (had?.stamp === stamp) return had.box;
+  const box = tightBounds(l);
+  BOXES.set(l, { stamp, box });
+  return box;
+}
+
+const PIC_IDS = new WeakMap<OffscreenCanvas, number>();
+let picIds = 0;
+function picId(c: OffscreenCanvas) { let n = PIC_IDS.get(c); if (!n) { n = ++picIds; PIC_IDS.set(c, n); } return n; }
+
+function contains(o: Obj, id: string): boolean { return o.children.some((c) => c.id === id || contains(c, id)); }
 
 function anyShown(o: Obj, ancestorHidden: boolean): boolean {
   const shown = o.visible && (!ancestorHidden || o.ignoreParentHide);

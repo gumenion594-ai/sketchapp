@@ -9,6 +9,8 @@ import { Renderer, renderFrame, cameraMatrix } from './render';
 import { applyTransition, transitionProgress } from './transitions';
 import { AudioBank } from './audio';
 import { store } from '../store/db';
+import { frameClock } from './particles';
+import { ready3D } from './bridge3d';
 
 export interface PlayFrame { root: Obj; layers: Map<string, TileLayer> }
 export interface BaseEnv { docW: number; docH: number; margin: number; marginY: number }
@@ -75,6 +77,8 @@ export async function loadAnimation(id: string, margin = 0.7): Promise<LoadedAni
     }
     return { root: f.root, layers };
   });
+  frames.forEach((f, i) => frameClock.set(f.layers, i / (data.fps ?? 12)));
+  await ready3D(frames.map((f) => f.root)).catch(() => {});
   const env = { docW: meta.width, docH: meta.height, margin: Math.round(meta.width * margin), marginY: Math.round(meta.height * margin) };
   return { meta, fps: data.fps ?? 12, frames, bank, env };
 }

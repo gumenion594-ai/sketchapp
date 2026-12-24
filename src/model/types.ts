@@ -2,6 +2,7 @@
 
 export type ObjType = 'canvas' | 'drawing' | 'color' | 'group'
   | 'shape' | 'cutout' | 'line' | 'gradient' | 'image' | 'pattern' | 'noise' | 'text' | 'effect' | 'hatching' | 'fractal'
+  | 'material' | 'particle' | 'mesh' | 'plane' | 'dummy' | 'lighting'
   | 'scene' | 'default' | 'camera' | 'sound' | 'transition' | 'video';
 
 export type Blend =
@@ -153,7 +154,7 @@ export function folderPath(c: Collection | undefined, id?: string): Folder[] {
 }
 
 /** Things that can hold children and clip them. */
-export const CONTAINER_TYPES: ObjType[] = ['canvas', 'scene', 'default', 'drawing', 'group', 'color', 'shape', 'cutout', 'line', 'gradient', 'image', 'pattern', 'noise', 'text', 'hatching', 'fractal'];
+export const CONTAINER_TYPES: ObjType[] = ['canvas', 'scene', 'default', 'drawing', 'group', 'color', 'shape', 'cutout', 'line', 'gradient', 'image', 'pattern', 'noise', 'text', 'hatching', 'fractal', 'mesh', 'plane', 'dummy', 'lighting', 'particle'];
 
 export function uid(): string {
   const a = new Uint8Array(9);
