@@ -59,6 +59,10 @@ export interface DocMeta {
   width: number;
   height: number;
   collection: string;
+  /** Folder inside the collection (none = the collection itself). */
+  folder?: string;
+  /** Time-lapse recording switched off for this document. */
+  noLapse?: boolean;
   trashed: boolean;
   created: number;
   updated: number;
@@ -68,6 +72,8 @@ export interface DocMeta {
 /** One animation frame: its own object tree and the pixel tiles of its Drawings. */
 export interface FrameRec {
   id: string;
+  /** The person's own name for the frame or page. */
+  name?: string;
   root: Obj;
   /** objId -> tile key -> stored tile id. Frames that share a tile share its id. */
   tiles?: Record<string, Record<string, string>>;
@@ -123,10 +129,27 @@ export interface DocData {
   workMargin: number;
 }
 
+export interface Folder { id: string; name: string; parent?: string; trashed?: boolean }
+
 export interface Collection {
   id: string;
   name: string;
   order: number;
+  folders?: Folder[];
+  trashed?: boolean;
+}
+
+/** In the Trash itself, or inside a folder or collection that is. */
+export function inTrash(d: DocMeta, colls: Collection[]): boolean {
+  const c = colls.find((x) => x.id === d.collection);
+  return d.trashed || !!c?.trashed || folderPath(c, d.folder).some((f) => f.trashed);
+}
+
+/** The folders from the collection down to `id`. */
+export function folderPath(c: Collection | undefined, id?: string): Folder[] {
+  const out: Folder[] = [];
+  for (let f = c?.folders?.find((x) => x.id === id); f && !out.includes(f); f = c!.folders!.find((x) => x.id === f!.parent)) out.unshift(f);
+  return out;
 }
 
 /** Things that can hold children and clip them. */

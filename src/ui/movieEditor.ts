@@ -2,7 +2,7 @@
 // It holds no drawings, only links to Animation documents, so fixing a frame in an Animation fixes
 // it in every Movie. Player on top, the scenes and extra audio along the bottom, settings on the right.
 
-import { DocMeta, DocData, MovieClip, MovieAudio, MovieData, uid, newCanvasTree } from '../model/types';
+import { inTrash, folderPath, DocMeta, DocData, MovieClip, MovieAudio, MovieData, uid, newCanvasTree } from '../model/types';
 import { loadAnimation, LoadedAnim, composeAnimFrame } from '../engine/animFrames';
 import { layoutMovie, drawMovieFrame, scheduleMovie, renderMovieMix, MOVIE_TRANSITIONS, Placed } from '../engine/movie';
 import { AudioBank, audioContext } from '../engine/audio';
@@ -344,7 +344,8 @@ export class MovieEditor {
 
   /** Pick Animations from the library: one by one, or a whole collection in its order. */
   private async addAnimations() {
-    const [all, colls] = await Promise.all([store.allMeta(), store.collections()]);
+    const [docs, colls] = await Promise.all([store.allMeta(), store.collections()]);
+    const all = docs.filter((d) => !inTrash(d, colls));
     const animsList = all.filter((d) => d.type === 'animation' && !d.trashed).sort((a, b) => a.name.localeCompare(b.name));
     if (!animsList.length) { toast('Make an Animation first: the Movie plays Animations'); return; }
     const chosen: string[] = [];
@@ -363,15 +364,17 @@ export class MovieEditor {
       });
       return b;
     }));
-    const collSel = h('select', { class: 'param-select' }, h('option', { value: '' }, 'Add a whole collection…'),
-      ...colls.filter((c) => animsList.some((d) => d.collection === c.id)).map((c) => h('option', { value: c.id }, c.name))) as HTMLSelectElement;
+    const collSel = h('select', { class: 'param-select' }, h('option', { value: '' }, 'Add a whole collection or folder…'),
+      ...colls.filter((c) => animsList.some((d) => d.collection === c.id)).flatMap((c) => [h('option', { value: c.id }, c.name),
+        ...(c.folders ?? []).filter((f) => animsList.some((d) => folderPath(c, d.folder).includes(f)))
+          .map((f) => h('option', { value: f.id }, `${c.name} › ${folderPath(c, f.id).map((x) => x.name).join(' › ')}`))])) as HTMLSelectElement;
     const body = h('div', { class: 'mv-pickbox' }, count, list, h('label', { class: 'mv-coll' }, collSel));
     const r = await dialog({ title: 'Add animations', body, buttons: [{ label: 'Cancel', value: '' }, { label: 'Add', value: 'ok', primary: true }] });
     list.querySelectorAll('img').forEach((i) => URL.revokeObjectURL((i as HTMLImageElement).src));
     if (r !== 'ok') return;
     if (collSel.value) {
       // a whole collection, in the collection's order (oldest first)
-      animsList.filter((d) => d.collection === collSel.value).sort((a, b) => a.created - b.created).forEach((d) => chosen.push(d.id));
+      animsList.filter((d) => d.collection === collSel.value || folderPath(colls.find((c) => c.id === d.collection), d.folder).some((f) => f.id === collSel.value)).sort((a, b) => a.created - b.created).forEach((d) => chosen.push(d.id));
     }
     if (!chosen.length) return;
     for (const id of chosen) if (!this.anims.has(id)) this.anims.set(id, await loadAnimation(id).catch(() => null));

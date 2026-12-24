@@ -49,13 +49,13 @@ export function dialog(opts: {
   });
 }
 
-export async function prompt(title: string, value: string, okLabel = 'OK'): Promise<string | null> {
+export async function prompt(title: string, value: string, okLabel = 'OK', emptyOk = false): Promise<string | null> {
   const input = h('input', { class: 'text-input', value });
   input.addEventListener('keydown', (e) => { if (e.key === 'Enter') (document.querySelector('.dialog .btn.primary') as HTMLButtonElement)?.click(); });
   const r = await dialog({ title, body: input, buttons: [{ label: 'Cancel', value: '' }, { label: okLabel, value: 'ok', primary: true }] });
   if (r !== 'ok') return null;
   const v = input.value.trim();
-  return v || null;
+  return v || (emptyOk ? '' : null);
 }
 
 /** A popover menu anchored to an element. */

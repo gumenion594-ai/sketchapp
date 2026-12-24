@@ -1,6 +1,7 @@
 // Looks, masks and effects of the object types from the design doc's object table.
 // Everything here is deterministic: the same settings always give the same pixels.
 
+import { needFont } from './fonts';
 import type { Obj } from '../model/types';
 
 type AnyCtx = CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D;
@@ -317,11 +318,12 @@ function drawTextOnLine(o: Obj, line: Obj, ctx: AnyCtx) {
 }
 
 export function textFont(p: Record<string, any>) {
+  needFont(p.font || 'sans', String(p.text ?? ''));
   const fam: Record<string, string> = {
     sans: 'Inter, system-ui, sans-serif', serif: 'Georgia, "Times New Roman", serif', mono: 'ui-monospace, Menlo, monospace',
-    rounded: '"Arial Rounded MT Bold", "Nunito", system-ui, sans-serif', hand: '"Comic Sans MS", "Segoe Print", cursive',
+    rounded: '"Arial Rounded MT Bold", "Nunito", system-ui, sans-serif', hand: '"Comic Sans MS", "Segoe Print", "Patrick Hand", cursive',
   };
-  return `${p.italic ? 'italic ' : ''}${p.bold ? '700 ' : '400 '}${p.size || 64}px ${fam[p.font || 'sans'] ?? fam.sans}`;
+  return `${p.italic ? 'italic ' : ''}${p.bold ? '700 ' : '400 '}${p.size || 64}px ${fam[p.font || 'sans'] ?? `"${p.font}", ${fam.sans}`}`;
 }
 
 /** Bounds of a text object's look (object coords). */

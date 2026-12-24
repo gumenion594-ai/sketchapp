@@ -512,3 +512,69 @@ button.nd-type { color: inherit; }
 .dialog:has(.ms-body) { display: flex; flex-direction: column; overflow: hidden; }
 .dialog .ms-body { overflow: auto; min-height: 0; flex: 1; }
 .dialog .ms-view { flex: none; }
+
+/* library: folders, selecting, dragging */
+.lib-path { display: flex; flex-wrap: wrap; gap: 4px; }
+.lib-path button { text-transform: inherit; letter-spacing: inherit; color: var(--accent); font: inherit; border-radius: 4px; }
+.lib-actions { flex-wrap: wrap; }
+.folder-card .fc-pics { display: grid; grid-template-columns: 1fr 1fr; gap: 3px; padding: 8px; aspect-ratio: 16/9; background: #22242a; }
+.fc-pics img { border-radius: 5px; min-height: 0; object-fit: cover; }
+.fc-ic { grid-column: 1 / -1; width: 54px; height: 54px; justify-self: center; align-self: center; color: var(--muted); }
+.fc-ic svg { width: 100%; height: 100%; }
+.folder-card .card-name .ic { display: inline-flex; width: 16px; height: 16px; margin-right: 6px; vertical-align: -3px; color: var(--accent); }
+.folder-card .card-name .ic svg { width: 100%; height: 100%; }
+.doc-card { -webkit-touch-callout: none; user-select: none; -webkit-user-select: none; }
+.doc-card.picked { outline: 3px solid var(--accent); }
+.doc-card.drag-src { opacity: .4; }
+.card-tick { position: absolute; right: 10px; top: 10px; width: 26px; height: 26px; border-radius: 50%; border: 2px solid #fff; background: rgba(20,21,24,.6); display: grid; place-items: center; font-weight: 700; color: #fff; }
+.picked .card-tick { background: var(--accent); }
+.drop-on { outline: 3px dashed var(--accent) !important; outline-offset: -2px; }
+.drag-ghost { position: fixed; z-index: 90; pointer-events: none; padding: 8px 14px; border-radius: 10px; background: var(--accent); color: #fff; font-weight: 600; max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.lib-pickbar { position: sticky; bottom: 0; margin-top: 20px; display: flex; align-items: center; flex-wrap: wrap; gap: 8px; padding: 10px 14px; background: var(--panel); border: 1px solid var(--line2); border-radius: 12px; }
+.lib-pickbar span { margin-right: auto; font-weight: 600; }
+.lib-pickbar .btn.small { margin: 0; }
+.mv-list { max-height: 50vh; overflow: auto; min-width: min(340px, 80vw); }
+.mv-list .menu-item { width: 100%; }
+.mv-list .menu-item.on { background: var(--accent-bg); color: #fff; }
+
+/* colour menu */
+.color-menu { max-height: calc(100vh - 40px); overflow-y: auto; }
+.cm-add { border: 1.5px dashed var(--muted); color: var(--muted); font-weight: 700; display: grid; place-items: center; }
+.cm-match { display: flex; flex-direction: column; gap: 4px; }
+.cm-mrow { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 11px; color: var(--muted); }
+.cm-mcells { display: flex; gap: 4px; }
+.cm-mcells .cm-cell { width: 21px; height: 21px; }
+
+.tl-row { display: flex; align-items: center; gap: 10px; }
+.tl-row input { flex: 1; min-width: 0; }
+.tl-row .btn { margin: 0; }
+.fr-num { max-width: 64px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* ---------- phones ---------- */
+.sheet-btn { display: none; }
+@media (max-width: 720px) {
+  .library { flex-direction: column; }
+  .lib-side { width: auto; flex-direction: row; align-items: center; padding: 8px; gap: 6px; border-right: 0; border-bottom: 1px solid var(--line); overflow-x: auto; flex: none; }
+  .lib-side-label, .lib-version, .lib-side .tb-spacer { display: none; }
+  .lib-brand { padding: 0 6px; font-size: 0; gap: 0; }
+  .lib-coll { flex: none; }
+  .lc-name { flex: none; max-width: 130px; }
+  .lib-main { padding: 16px 14px 28px; }
+  .lib-grid { grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 12px; }
+  .topbar { overflow-x: auto; justify-content: flex-start; height: 56px; padding: 0 6px; scrollbar-width: none; }
+  .topbar::-webkit-scrollbar { display: none; }
+  .tb-left, .tb-right { flex: none; }
+  .dt-name { max-width: 90px; }
+  .toolcol { width: 52px; }
+  .editor-body { position: relative; }
+  .editor-body > .panel { position: absolute; left: 0; right: 0; bottom: 0; width: auto; height: min(56%, 460px); z-index: 20; border-left: 0; border-top: 1px solid var(--line2); border-radius: 16px 16px 0 0; transform: translateY(102%); visibility: hidden; transition: transform .2s, visibility .2s; box-shadow: 0 -8px 30px rgba(0,0,0,.5); }
+  .editor.sheet .editor-body > .panel { transform: none; visibility: visible; }
+  .sheet-btn { display: grid; place-items: center; position: absolute; right: 12px; bottom: 12px; width: 52px; height: 52px; padding: 13px; border-radius: 50%; background: var(--accent); color: #fff; z-index: 25; box-shadow: 0 4px 16px rgba(0,0,0,.5); }
+  .editor.sheet .sheet-btn { bottom: calc(min(56%, 460px) + 12px); }
+  .lasso-bar { bottom: 74px; }
+  .lasso-bar .btn { padding: 0 9px; }
+  .dialog { max-width: 94vw; max-height: 94vh; overflow: auto; }
+}
+@media (max-width: 720px) { .zoom-label { right: 74px; bottom: 24px; } }
+.fb-actions { flex-wrap: wrap; }
+.fb-actions .btn.small { white-space: nowrap; flex: 1 1 auto; }

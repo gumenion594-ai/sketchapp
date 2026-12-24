@@ -17,14 +17,18 @@ import { TileLayer, TILE, snapshotBefore, snapshotAfter, tileFromSnapshot, tileI
 import { Stroke, PenSettings, BrushDef, BUILTIN_BRUSHES, ERASER, Pt, onTipLoaded, preloadTips } from '../engine/brushes';
 import { brushEditor, allBrushes } from './brushEditor';
 import { floodMask, paintMask, FillPaint } from '../engine/fill';
+import { FONTS, userFonts, importFont, onFontLoaded } from '../engine/fonts';
+import { exportProject } from '../store/project';
+import { TimeLapse } from './timelapse';
+import { saveFile, pickFiles } from './files';
 import { findAreas, traceMask, toOutline, FoundArea } from '../engine/trace';
 import { extractLines, LINE_DEFAULTS } from '../engine/lines';
-import { getImage, effectReach, outlinePath, outlineLoops, objMatrix, FILL_TYPES, simplifyStroke, textBounds, EFFECTS, PATH_TYPES, setImageLoadedCallback } from '../engine/objects';
+import { drawLook, getImage, effectReach, outlinePath, outlineLoops, objMatrix, FILL_TYPES, simplifyStroke, textBounds, EFFECTS, PATH_TYPES, setImageLoadedCallback } from '../engine/objects';
 import { splitVideo, setVideoReadyCallback, videoBlobs, setVideoBlob } from '../engine/video';
 import { eraseId, Renderer, RenderEnv, workRect, renderExport, renderExportArea, sampleColor, renderFrame, cameraRect, findCamera } from '../engine/render';
 import { History } from '../engine/history';
 import { store, TileRecord } from '../store/db';
-import { h, toast, popover, prompt, dialog } from './dom';
+import { h, toast, popover, prompt, dialog, menuList } from './dom';
 import { icon, icons, typeIcon } from './icons';
 import { colorMenu, pushRecent, hexToRgb, rgbToHex, hsl } from './colorMenu';
 import { slider, toggle } from './controls';
@@ -32,6 +36,8 @@ import { slider, toggle } from './controls';
 type HandleKind = 'symCenter' | 'symAngle' | 'vp' | 'pt' | 'g0' | 'g1' | 'hc' | 'xf' | 'sphere';
 /** Transform handles, by index: corners, sides, turn. */
 const XF = ['tl', 'tr', 'br', 'bl', 't', 'r', 'b', 'l', 'rot'] as const;
+/** Objects with a small picture in the list (Drawings and Colors have their own). */
+const LOOKS: ObjType[] = ['shape', 'cutout', 'line', 'text', 'image', 'gradient', 'pattern', 'noise', 'hatching', 'fractal'];
 /** What the eraser works on besides Drawings (with an erase mask). */
 const ERASABLE: ObjType[] = ['text', 'image', 'shape', 'cutout', 'line', 'color', 'gradient', 'pattern', 'noise', 'hatching', 'fractal', 'effect'];
 /** Pixels copied with the lasso; can be pasted in any document. */
@@ -55,7 +61,7 @@ interface Settings {
   fill: { mode: 'color' | 'gradient'; color2: string; tolerance: number; grow: number; gap: number; asShape: boolean };
   eraserKind: 'hard' | 'soft' | 'pressure';
   symmetry: { mode: 'off' | 'line' | 'radial'; angle: number; count: number };
-  perspective: { mode: 0 | 1 | 2 | 3 };
+  perspective: { mode: 0 | 1 | 2 | 3 | 'free' | 'sphere' };
   /** Shadow and light pen tint, per brush id. */
   tints: Record<string, { on: boolean; amount: number }>;
 }
@@ -123,7 +129,7 @@ function boxOf(pts: { x: number; y: number }[]): Area {
 interface TouchInfo { id: number; x: number; y: number; sx: number; sy: number }
 
 /** One frame while the document is open: its tree and the pixels of its Drawings. */
-export interface LiveFrame { id: string; root: Obj; layers: Map<string, TileLayer>; tiles?: FrameRec['tiles'] }
+export interface LiveFrame { id: string; name?: string; root: Obj; layers: Map<string, TileLayer>; tiles?: FrameRec['tiles'] }
 
 export const DEFAULT_ONION: OnionSettings = {
   on: true, before: 1, after: 1, opacity: 0.35, colorBefore: '#ff3b3b', colorAfter: '#2bd66a', selectedOnly: false, outline: false,
@@ -201,7 +207,7 @@ export class Editor {
     this.root = data.root;
     if (this.paged) {
       const recs = data.frames?.length ? data.frames : [{ id: uid(), root: data.root }];
-      this.frames = recs.map((f) => ({ id: f.id, root: f.root, layers: new Map(), tiles: f.tiles }));
+      this.frames = recs.map((f) => ({ id: f.id, name: f.name, root: f.root, layers: new Map(), tiles: f.tiles }));
       this.cur = Math.max(0, Math.min(this.frames.length - 1, data.current ?? 0));
       this.fps = data.fps ?? 12;
       this.onion = { ...DEFAULT_ONION, ...(data.onion ?? {}) };
@@ -217,6 +223,7 @@ export class Editor {
     this.symCenter = { x: this.meta.width / 2, y: this.meta.height / 2 };
     const W = this.meta.width, H = this.meta.height;
     this.vps = [{ x: W * 0.5, y: H * 0.4 }, { x: -W * 0.25, y: H * 0.4 }, { x: W * 1.25, y: H * 0.4 }, { x: W * 0.5, y: H * 2.2 }];
+    this.sphere = { x: W / 2, y: H / 2, r: Math.min(W, H) * 0.48 };
     const firstDrawing = this.allObjs().find((o) => o.type === 'drawing');
     this.selectedId = firstDrawing?.id ?? this.root.id;
     walk(this.root, (o) => { if (o.type === 'drawing' && !this.layers.has(o.id)) this.layers.set(o.id, new TileLayer()); });
@@ -230,6 +237,12 @@ export class Editor {
       };
     }
     preloadTips(allBrushes());
+    this.offFont = onFontLoaded(() => {
+      if (!this.el) return; this.playCache.clear(); this.lookSig.clear(); this.renderPanel(); this.requestRender(); });
+    this.lapse = new TimeLapse(meta.id, () => {
+      if (this.stroke || this.xform || this.moveDrag || this.handleDrag || this.floating || this.playing) return null;
+      return renderExport(this.root, this.envNoStroke(), Math.min(1, 800 / Math.max(this.meta.width, this.meta.height)));
+    }, !meta.noLapse);
     setImageLoadedCallback(() => this.requestRender());
     setVideoReadyCallback(() => this.requestRender());
     this.stopTips = onTipLoaded(() => { this.requestRender(); this.refreshTools?.(); });
@@ -240,6 +253,8 @@ export class Editor {
   symCenter: { x: number; y: number };
   /** Perspective vanishing points (doc coords): [0] for 1-point, [1],[2] for 2-point, + [3] for 3-point. */
   vps: { x: number; y: number }[];
+  /** Spherical (fisheye) guides. */
+  private sphere = { x: 0, y: 0, r: 100 };
   private shapeBtn!: HTMLElement;
   private fillBtn!: HTMLElement;
   private symBtn!: HTMLElement;
@@ -258,6 +273,8 @@ export class Editor {
   /** A Shape, Cutout or Line waiting for its outline to be drawn with the next stroke. */
   private outlineFor: string | null = null;
   private lassoBar!: HTMLElement;
+  private lapse: TimeLapse;
+  private offFont: () => void;
   private xfNote!: HTMLElement;
 
   // ---------- loading ----------
@@ -627,6 +644,30 @@ export class Editor {
     this.rawPush({ label: 'Copy previous frame', undo: () => apply(oldRoot, oldLayers), redo: () => apply(root, layers) });
   }
 
+  /** A copy of this frame or page right after it. */
+  duplicateFrame() {
+    if (this.playing) this.stopPlay();
+    this.syncCur();
+    const f = this.frames[this.cur];
+    if (!this.book) { this.insertFrame(this.frameFrom(copyForNewFrame(f.root, null), f), this.cur + 1, 'Duplicate frame'); return; }
+    // pages stand on their own, so the copy gets its own objects
+    const root = cloneObj(f.root), layers = new Map<string, TileLayer>();
+    walk(root, (o) => {
+      const was = o.id;
+      o.id = uid();
+      for (const [a, b] of [[was, o.id], [eraseId(was), eraseId(o.id)]]) { const l = f.layers.get(a); if (l) layers.set(b, l.share()); }
+    });
+    this.insertFrame({ id: uid(), name: f.name && f.name + ' copy', root, layers }, this.cur + 1, 'Duplicate page');
+  }
+
+  async renameFrame() {
+    const f = this.frames[this.cur], n = await prompt(this.book ? 'Page name' : 'Frame name', f.name ?? '', 'Rename', true);
+    if (n === null || n === (f.name ?? '')) return;
+    const was = f.name, set = (v?: string) => { f.name = v; this.markDirty(); this.frameBox?.refresh(); };
+    set(n || undefined);
+    this.rawPush({ label: 'Rename', undo: () => set(was), redo: () => set(n || undefined) });
+  }
+
   /** Books: a new blank page right after this one (it does not copy the page). */
   addPage() {
     this.syncCur();
@@ -987,8 +1028,9 @@ export class Editor {
 
   /** Saves a moment after the last change, but never in the middle of a stroke, a selection or a drag. */
   private autosave() {
+    this.lapse?.touch();
     this.saveTimer = window.setTimeout(() => {
-      if (this.stroke || this.floating || this.pointsDraft || this.xform || this.moveDrag || this.handleDrag || this.lassoPath || this.outlineDraft) this.autosave();
+      if (this.stroke || this.floating || this.pointsDraft || this.xform || this.moveDrag || this.handleDrag || this.lassoPath || this.outlineDraft) { clearTimeout(this.saveTimer); this.autosave(); }
       else void this.save();
     }, 1500);
   }
@@ -997,7 +1039,7 @@ export class Editor {
   mount(parent: HTMLElement) {
     const top = h('div', { class: 'topbar' });
     const backBtn = h('button', { class: 'tb-btn', title: 'Library', html: icons.back, onclick: () => this.exit() });
-    const title = h('button', { class: 'doc-title', onclick: () => this.renameDoc() },
+    const title = h('button', { class: 'doc-title', title: 'Rename, time-lapse, project file', onclick: (e: Event) => this.docMenu(e.currentTarget as HTMLElement) },
       h('span', { class: 'dt-name' }, this.meta.name), h('span', { class: 'dt-sub' }, `${this.anim ? 'Animation' : this.book ? 'Book' : 'Canvas'} · ${this.meta.width} × ${this.meta.height} px`));
     const caret = '<svg class="caret" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round"><path d="M6 9l6 6 6-6"/></svg>';
     this.toolBtns.move = h('button', { class: 'tb-btn', title: 'Move (V) · tap an object to select it', html: icons.move, onclick: () => this.setTool(this.settings.tool === 'move' ? 'pen' : 'move') });
@@ -1039,6 +1081,7 @@ export class Editor {
     if (PERF) (PERF as any).ed = this;
     this.zoomLabel = h('button', { class: 'zoom-label', title: 'Tap to fit to screen', onclick: () => this.fit() });
     this.lassoBar = h('div', { class: 'lasso-bar' });
+    const sheetBtn = h('button', { class: 'sheet-btn', title: 'Objects and settings', html: icons.layers, onclick: () => this.toggleSheet() });
     this.xfNote = h('div', { class: 'xf-note' });
     const exitEV = h('button', { class: 'exit-ev', onclick: () => this.setExportView(false) }, h('span', { html: icons.close, class: 'ic' }), 'Exit export view');
     this.ovLabel = h('span', { class: 'ov-name' });
@@ -1048,7 +1091,7 @@ export class Editor {
     const viewMode = h('div', { class: 'view-mode', role: 'group', 'aria-label': 'View mode' },
       h('button', { class: 'vm-btn active', 'aria-pressed': 'true' }, '2D'),
       h('button', { class: 'vm-btn', 'aria-pressed': 'false', onclick: () => toast('3D view comes in a later version') }, '3D'));
-    this.stageWrap = h('div', { class: 'stage-wrap' }, this.stage, this.zoomLabel, exitEV, ovBar, viewMode, this.lassoBar, this.xfNote);
+    this.stageWrap = h('div', { class: 'stage-wrap' }, this.stage, this.zoomLabel, exitEV, ovBar, viewMode, this.lassoBar, this.xfNote, sheetBtn);
 
     // objects panel
     this.paramBox = h('div', { class: 'params' });
@@ -1081,6 +1124,8 @@ export class Editor {
     }
 
     this.el = h('div', { class: 'editor' + (this.anim ? ' anim' : '') + (this.book ? ' book' : '') }, top, h('div', { class: 'editor-body' }, tools, this.stageWrap, panel));
+    // a tapped button must not keep the keyboard: Enter would press it again
+    this.el.addEventListener('click', (e) => { ((e.target as HTMLElement).closest('button') as HTMLElement | null)?.blur(); });
     parent.append(this.el);
 
     this.bindInput();
@@ -1171,6 +1216,7 @@ export class Editor {
 
   /** Redraw on the next frame. `area` (device pixels) limits it to that part when nothing else changed. */
   requestRender(area?: Area, viewMove = false) {
+    if (!this.el) return; // a font or picture finished loading before the editor is on screen
     if (!viewMove) { this.viewOnly = false; if (!this.playTick) this.playCache.clear(); }
     if (!area) this.fullRedraw = true;
     else if (!this.dirty) this.dirty = { ...area };
@@ -1547,10 +1593,10 @@ export class Editor {
     if (vps.length) {
       ctx.setLineDash([]);
       ctx.lineWidth = 1 * px;
-      // horizon
+      // horizon (free points don't share one)
       const hy = this.vps[vps[0]].y;
       ctx.strokeStyle = 'rgba(255,170,60,0.9)';
-      ctx.beginPath(); ctx.moveTo(-big, hy); ctx.lineTo(big, hy); ctx.stroke();
+      if (this.settings.perspective.mode !== 'free') { ctx.beginPath(); ctx.moveTo(-big, hy); ctx.lineTo(big, hy); ctx.stroke(); }
       ctx.strokeStyle = 'rgba(255,170,60,0.45)';
       for (const i of vps) {
         const v = this.vps[i];
@@ -1561,6 +1607,22 @@ export class Editor {
         }
       }
       for (const i of vps) dot(this.vps[i].x, this.vps[i].y, 7, '#FF9F1C');
+    }
+    if (this.settings.perspective.mode === 'sphere' && !this.objectViewId) {
+      const { x, y, r } = this.sphere, N = 8;
+      ctx.lineWidth = 1 * px; ctx.strokeStyle = 'rgba(255,170,60,0.55)';
+      ctx.beginPath();
+      for (let i = 1; i < N; i++) {
+        // curves through the poles, evenly spaced by angle: one set stands up, one lies down
+        const q = r * Math.tan(i / N * Math.PI / 4);
+        ctx.moveTo(x, y - r); ctx.ellipse(x, y, q, r, 0, -Math.PI / 2, Math.PI * 1.5);
+        ctx.moveTo(x + r, y); ctx.ellipse(x, y, r, q, 0, 0, Math.PI * 2);
+      }
+      for (let i = 0; i < 12; i++) { const a = i / 12 * Math.PI; ctx.moveTo(x - Math.cos(a) * r, y - Math.sin(a) * r); ctx.lineTo(x + Math.cos(a) * r, y + Math.sin(a) * r); }
+      ctx.stroke();
+      ctx.strokeStyle = 'rgba(255,170,60,0.95)'; ctx.lineWidth = 1.5 * px;
+      ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI * 2); ctx.stroke();
+      dot(x, y, 7, '#FF9F1C'); dot(x + r, y, 6, '#FFB547');
     }
     // lasso path being drawn
     if (this.lassoPath) {
@@ -1700,6 +1762,9 @@ export class Editor {
   }
 
   // ---------- tools ----------
+  /** Small screens: the object panel slides up from the bottom. */
+  private toggleSheet() { this.el.classList.toggle('sheet'); }
+
   private toolClick(tool: Tool, btn: HTMLElement) {
     if (this.settings.tool === tool) {
       if (tool === 'pen') this.penMenu(btn);
@@ -1896,7 +1961,12 @@ export class Editor {
   private perspectiveMenu(anchor: HTMLElement) {
     const pe = this.settings.perspective;
     let close = () => {};
-    const set = (m: 0 | 1 | 2 | 3) => { pe.mode = m; this.saveSettings(); this.refreshTools(); this.requestRender(); close(); };
+    const set = (m: Settings['perspective']['mode']) => {
+      pe.mode = m;
+      if (m === 'free' && this.vps.length < 5) this.vps.push({ x: this.meta.width * 0.3, y: this.meta.height * 0.4 }, { x: this.meta.width * 0.7, y: this.meta.height * 0.4 });
+      this.saveSettings(); this.refreshTools(); this.requestRender(); close();
+    };
+    const pts = (n: number) => { if (n > 0) this.vps.push({ x: this.meta.width * (0.2 + 0.6 * Math.random()), y: this.meta.height * (0.2 + 0.6 * Math.random()) }); else if (this.vps.length > 5) this.vps.pop(); this.requestRender(); };
     const box = h('div', { class: 'pen-menu' },
       h('div', { class: 'pm-title' }, 'Perspective guides'),
       h('div', { class: 'seg' },
@@ -1904,7 +1974,10 @@ export class Editor {
         h('button', { class: 'seg-btn' + (pe.mode === 1 ? ' active' : ''), onclick: () => set(1) }, '1-point'),
         h('button', { class: 'seg-btn' + (pe.mode === 2 ? ' active' : ''), onclick: () => set(2) }, '2-point'),
         h('button', { class: 'seg-btn' + (pe.mode === 3 ? ' active' : ''), onclick: () => set(3) }, '3-point')),
-      h('button', { class: 'menu-item', disabled: true }, 'Spherical (later)'),
+      h('div', { class: 'seg' },
+        h('button', { class: 'seg-btn' + (pe.mode === 'free' ? ' active' : ''), onclick: () => set('free') }, 'Any points'),
+        h('button', { class: 'seg-btn' + (pe.mode === 'sphere' ? ' active' : ''), onclick: () => set('sphere') }, 'Spherical')),
+      pe.mode === 'free' ? h('div', { class: 'pm-btns' }, h('button', { class: 'btn small', onclick: () => pts(1) }, 'Add a point'), h('button', { class: 'btn small', onclick: () => pts(-1) }, 'Remove the last')) : null,
       h('p', { class: 'pm-note' }, 'Guide lines only: they are never drawn or exported. Drag a vanishing point to move it. With "Straighten every stroke" on, lines snap towards the nearest vanishing point.'));
     close = popover(anchor, box, 'below');
   }
@@ -2347,7 +2420,7 @@ export class Editor {
     // handles of the selected object: control points, gradient ends, hatching centre
     const so = this.selected, sp = so.props ?? {};
     if (!this.exportView) out.push(...this.xformHandles());
-    if (!this.lockedBy(so) && !this.exportView && !(this.settings.tool === 'move' && out.length)) {
+    if (!this.lockedBy(so) && !this.exportView && this.settings.tool !== 'eraser' && !(this.settings.tool === 'move' && out.length)) {
       if (PATH_TYPES.includes(so.type)) { let i = 0; for (const l of outlineLoops(sp)) for (const q of l) out.push({ kind: 'pt', index: i++, x: q.x + so.x, y: q.y + so.y }); }
       if (so.type === 'gradient') {
         out.push({ kind: 'g0', index: 0, x: (sp.x0 ?? 0) + so.x, y: (sp.y0 ?? 0) + so.y });
@@ -2364,13 +2437,14 @@ export class Editor {
       }
     }
     for (const i of this.activeVps()) out.push({ kind: 'vp', index: i, ...this.vps[i] });
+    if (this.settings.perspective.mode === 'sphere' && !this.objectViewId) out.push({ kind: 'sphere', index: 0, x: this.sphere.x, y: this.sphere.y }, { kind: 'sphere', index: 1, x: this.sphere.x + this.sphere.r, y: this.sphere.y });
     return out;
   }
 
   private activeVps(): number[] {
     if (this.objectViewId) return [];
     const m = this.settings.perspective.mode;
-    return m === 1 ? [0] : m === 2 ? [1, 2] : m === 3 ? [1, 2, 3] : [];
+    return m === 1 ? [0] : m === 2 ? [1, 2] : m === 3 ? [1, 2, 3] : m === 'free' ? this.vps.slice(4).map((_, i) => i + 4) : [];
   }
 
   private handleAt(px: number, py: number) {
@@ -2395,7 +2469,9 @@ export class Editor {
       this.requestRender();
       return;
     }
-    if (hd.kind === 'symCenter') this.symCenter = { x: Math.round(d.x), y: Math.round(d.y) };
+    if (hd.kind === 'sphere') {
+      if (hd.index === 0) { this.sphere.x = d.x; this.sphere.y = d.y; } else this.sphere.r = Math.max(40, Math.hypot(d.x - this.sphere.x, d.y - this.sphere.y));
+    } else if (hd.kind === 'symCenter') this.symCenter = { x: Math.round(d.x), y: Math.round(d.y) };
     else if (hd.kind === 'symAngle') {
       let a = (Math.atan2(d.y - this.symCenter.y, d.x - this.symCenter.x) * 180) / Math.PI;
       a = ((a % 180) + 180) % 180;
@@ -3647,10 +3723,42 @@ export class Editor {
       if (!url && !this.layers.get(o.id)?.isEmpty()) this.scheduleThumb(o.id);
       return h('span', { class: 'row-prev', style: url ? { backgroundImage: `url(${url})` } : {} });
     }
+    if (LOOKS.includes(o.type)) {
+      // drawn again only when something about it changed
+      const sig = o.type + '|' + (o.children.find((c) => c.type === 'color')?.color ?? '') + JSON.stringify(o.props ?? {}, (k, v) => k === 'src' ? (v as string)?.length : v);
+      if (this.lookSig.get(o.id) !== sig) { this.lookSig.set(o.id, sig); this.scheduleThumb(o.id); }
+      const url = this.thumbs.get(o.id);
+      return h('span', { class: 'row-prev', style: url ? { backgroundImage: `url(${url})` } : {} });
+    }
     return h('span', { class: 'row-prev none' });
   }
 
   private pendingThumbs = new Set<string>();
+  private lookSig = new Map<string, string>();
+  /** A small picture of a Shape, Line, Text, Image or fill for the object list. */
+  private lookThumb(o: Obj): OffscreenCanvas | null {
+    const W = 72, H = 48, c = new OffscreenCanvas(W, H), g = c.getContext('2d')!;
+    const b = FILL_TYPES.includes(o.type) ? { x0: 0, y0: 0, x1: this.meta.width, y1: this.meta.height } : this.ownBounds(o);
+    if (!b || !(b.x1 > b.x0) || !(b.y1 > b.y0)) return null;
+    if (o.type === 'image' && !getImage(o.props?.src as string)) { this.lookSig.delete(o.id); return null; }
+    const pad = PATH_TYPES.includes(o.type) ? 6 : 0;
+    const s = (FILL_TYPES.includes(o.type) ? Math.max : Math.min)((W - pad) / (b.x1 - b.x0), (H - pad) / (b.y1 - b.y0));
+    g.translate(W / 2, H / 2); g.scale(s, s); g.translate(-(b.x0 + b.x1) / 2, -(b.y0 + b.y1) / 2);
+    g.translate(o.x, o.y);
+    if (PATH_TYPES.includes(o.type)) {
+      const path = outlinePath(o.props!, o.type !== 'line'), col = o.children.find((x) => x.type === 'color')?.color;
+      g.lineJoin = 'round';
+      if (o.type === 'line') { g.strokeStyle = o.props!.color || '#000'; g.lineWidth = Math.max(o.props!.thickness || 0, 2.5 / s); g.stroke(path); return c; }
+      if (col) { g.fillStyle = col; g.fill(path); }
+      g.strokeStyle = o.type === 'cutout' ? '#FF4D8D' : '#8a8f9a'; g.lineWidth = 2 / s; g.stroke(path);
+      return c;
+    }
+    const m = objMatrix(o);
+    if (m) g.transform(m.a, m.b, m.c, m.d, m.e, m.f);
+    drawLook(o, g, { x: -o.x, y: -o.y, w: this.meta.width, h: this.meta.height }, s, findParent(this.root, o.id) ?? undefined);
+    return c;
+  }
+
   private scheduleThumb(id: string) {
     this.pendingThumbs.add(id);
     clearTimeout(this.thumbTimer);
@@ -3658,6 +3766,14 @@ export class Editor {
       const ids = [...this.pendingThumbs];
       this.pendingThumbs.clear();
       for (const i of ids) {
+        const lo = this.layers.has(i) ? null : findObj(this.root, i);
+        if (lo && LOOKS.includes(lo.type)) {
+          const c = this.lookThumb(lo), was = this.thumbs.get(i);
+          if (was) URL.revokeObjectURL(was);
+          this.thumbs.delete(i);
+          if (c) this.thumbs.set(i, URL.createObjectURL(await c.convertToBlob()));
+          continue;
+        }
         const l = this.layers.get(i);
         const old = this.thumbs.get(i);
         if (old) URL.revokeObjectURL(old);
@@ -4197,7 +4313,13 @@ export class Editor {
         ta.addEventListener('input', () => { P.text = ta.value; this.requestRender(); });
         ta.addEventListener('change', () => set('Text', 'text', ta.value, t0));
         box.append(ta);
-        sel('Font', 'font', 'sans', [['sans', 'Sans'], ['serif', 'Serif'], ['mono', 'Mono'], ['rounded', 'Rounded'], ['hand', 'Handwritten']]);
+        sel('Font', 'font', 'sans', [...FONTS, ...userFonts().map((n): [string, string] => [n, n + ' (yours)'])]);
+        btn('Import a font file…', async () => {
+          const [file] = await pickFiles('.ttf,.otf,.woff,.woff2,font/*');
+          if (!file) return;
+          try { set('Font', 'font', await importFont(file, file.name), P.font); this.renderPanel(); toast('Font added. It’s also in the Font list of every Text now.'); }
+          catch { toast('That font file can’t be read'); }
+        });
         num('Size', 'size', 64, 6, 1000, 1, (v) => v + ' px');
         col('Colour', 'color', '#1d1d1f');
         sel('Align', 'align', 'left', [['left', 'Left'], ['center', 'Centre'], ['right', 'Right']]);
@@ -4532,11 +4654,24 @@ export class Editor {
     }
   }
 
+  private docMenu(anchor: HTMLElement) {
+    let close = () => {};
+    close = popover(anchor, menuList([
+      { label: 'Rename', icon: icons.edit, onclick: () => void this.renameDoc() },
+      { label: 'Time-lapse…', icon: icons.play, onclick: () => void this.lapse.open(this.meta.name, (v) => { this.meta.noLapse = !v; this.markDirty(); }) },
+      { label: 'Save as a project file', icon: icons.folder, onclick: async () => {
+        await this.save();
+        toast('Making the project file…');
+        try { saveFile(await exportProject([this.meta.id]), this.meta.name + '.sketchapp'); toast('Project file saved. Open it on another device with Import in the library.'); } catch (e) { toast((e as Error).message); }
+      } },
+    ], () => close()));
+  }
+
   private async renameDoc() {
     const n = await prompt('Rename document', this.meta.name, 'Rename');
     if (!n) return;
     this.meta.name = n;
-    (this.el.querySelector('.doc-title') as HTMLElement).textContent = n;
+    (this.el.querySelector('.dt-name') as HTMLElement).textContent = n;
     this.markDirty();
   }
 
@@ -4601,7 +4736,7 @@ export class Editor {
           }
           tiles[objId] = m;
         }
-        return { id: f.id, root: cloneObj(f.root), tiles };
+        return { id: f.id, ...(f.name ? { name: f.name } : {}), root: cloneObj(f.root), tiles };
       });
       const put: TileRecord[] = [];
       const audio = new Set<string>();
@@ -4661,6 +4796,7 @@ export class Editor {
   }
 
   async exit() {
+    this.offFont();
     await this.save();
     await this.collectGarbage().catch(() => {});
     this.destroy();

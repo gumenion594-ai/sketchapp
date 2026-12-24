@@ -13,7 +13,10 @@ export interface TileRecord {
 }
 
 const DB_NAME = 'sketchapp';
-const DB_VER = 1;
+const DB_VER = 2;
+
+/** Things kept beside documents: time-lapse pictures and imported fonts. */
+export interface Extra { id: string; doc: string; blob: Blob }
 
 function req<T>(r: IDBRequest<T>): Promise<T> {
   return new Promise((res, rej) => { r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); });
@@ -32,13 +35,21 @@ class Store {
         const r = indexedDB.open(DB_NAME, DB_VER);
         r.onupgradeneeded = () => {
           const db = r.result;
-          db.createObjectStore('collections', { keyPath: 'id' });
-          db.createObjectStore('meta', { keyPath: 'id' });
-          db.createObjectStore('docs', { keyPath: 'id' });
-          const t = db.createObjectStore('tiles', { keyPath: 'id' });
-          t.createIndex('doc', 'doc');
+          if (!db.objectStoreNames.contains('meta')) {
+            db.createObjectStore('collections', { keyPath: 'id' });
+            db.createObjectStore('meta', { keyPath: 'id' });
+            db.createObjectStore('docs', { keyPath: 'id' });
+            const t = db.createObjectStore('tiles', { keyPath: 'id' });
+            t.createIndex('doc', 'doc');
+          }
+          if (!db.objectStoreNames.contains('extras')) db.createObjectStore('extras', { keyPath: 'id' }).createIndex('doc', 'doc');
         };
-        r.onsuccess = () => res(r.result);
+        r.onblocked = () => alert('Sketchapp was updated. Close its other tabs, then this one continues.');
+        r.onsuccess = () => {
+          // a newer version in another tab needs this one to let go of the storage
+          r.result.onversionchange = () => { r.result.close(); this.dbp = null; };
+          res(r.result);
+        };
         r.onerror = () => rej(r.error);
       });
     }
@@ -48,10 +59,10 @@ class Store {
   async collections(): Promise<Collection[]> {
     const db = await this.db();
     let list = await req(db.transaction('collections').objectStore('collections').getAll()) as Collection[];
-    if (!list.length) {
+    if (!list.some((c) => !c.trashed)) {
       const first: Collection = { id: uid(), name: 'Sketches', order: 0 };
       await this.putCollection(first);
-      list = [first];
+      list = [first, ...list];
     }
     return list.sort((a, b) => a.order - b.order);
   }
@@ -109,7 +120,32 @@ class Store {
     await txDone(t);
   }
 
+  async putExtra(x: Extra) {
+    const db = await this.db();
+    const t = db.transaction('extras', 'readwrite');
+    t.objectStore('extras').put(x);
+    await txDone(t);
+  }
+
+  async extras(doc: string): Promise<Extra[]> {
+    const db = await this.db();
+    return await req(db.transaction('extras').objectStore('extras').index('doc').getAll(doc)) as Extra[];
+  }
+
+  async extraKeys(doc: string): Promise<string[]> {
+    const db = await this.db();
+    return await req(db.transaction('extras').objectStore('extras').index('doc').getAllKeys(doc)) as string[];
+  }
+
+  async deleteExtras(ids: string[]) {
+    const db = await this.db();
+    const t = db.transaction('extras', 'readwrite');
+    for (const id of ids) t.objectStore('extras').delete(id);
+    await txDone(t);
+  }
+
   async deleteDocForever(id: string) {
+    await this.deleteExtras(await this.extraKeys(id));
     const db = await this.db();
     const keys = (await this.getTiles(id)).map((r) => r.id);
     const t = db.transaction(['meta', 'docs', 'tiles'], 'readwrite');

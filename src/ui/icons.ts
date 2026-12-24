@@ -28,6 +28,7 @@ export const icons = {
   points: P('<path d="M4 18C7 6 13 20 20 6"/><circle cx="4" cy="18" r="1.8" fill="currentColor"/><circle cx="11" cy="12" r="1.8" fill="currentColor"/><circle cx="20" cy="6" r="1.8" fill="currentColor"/>'),
   radial: P('<circle cx="12" cy="12" r="8.5"/><path d="M12 3.5v17M4.6 7.8l14.8 8.4M4.6 16.2l14.8-8.4" stroke-dasharray="2 2"/>'),
   plus: P('<path d="M12 5v14M5 12h14"/>'),
+  layers: P('<path d="M12 4l9 5-9 5-9-5zM3 14l9 5 9-5"/>'),
   mirrorH: P('<path d="M12 3v18M9 7L3 17h6zM15 7l6 10h-6z"/>'),
   mirrorV: P('<path d="M3 12h18M7 9L17 3v6zM7 15l10 6v-6z"/>'),
   rotate: P('<path d="M20 12a8 8 0 1 1-2.6-5.9M20 3v5h-5"/>'),

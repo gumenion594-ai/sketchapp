@@ -53,6 +53,19 @@ export function pushRecent(c: string) {
   localStorage.setItem(RECENT_KEY, JSON.stringify(list));
 }
 
+const SWATCH_KEY = 'sketchapp.swatches';
+function swatches(): string[] { try { return JSON.parse(localStorage.getItem(SWATCH_KEY) || '[]'); } catch { return []; } }
+
+/** Colours that go with `c`, by turning the hue or changing how light it is. */
+export function matching(c: string): [string, string[]][] {
+  const [hh, s, v] = rgbToHsv(...hexToRgb(c)), turn = (...a: number[]) => a.map((d) => rgbToHex(...hsvToRgb((hh + d + 360) % 360, s, v)));
+  const l = v * (1 - s / 2), sl = l && l < 1 ? (v - l) / Math.min(l, 1 - l) : 0;
+  return [
+    ['Opposite', turn(180)], ['Neighbours', turn(-30, -15, 15, 30)], ['Triad', turn(120, 240)], ['Split', turn(150, 210)],
+    ['Lighter, darker', [0.9, 0.75, 0.6, 0.4, 0.25, 0.1].map((x) => rgbToHex(...hsl(hh, sl, x)))],
+  ];
+}
+
 const BASICS = ['#000000', '#ffffff', '#7f7f7f', '#e63946', '#f4a261', '#ffd166', '#2a9d8f', '#3a86ff', '#8338ec', '#ff70a6', '#6b4226', '#264653'];
 
 export function colorMenu(initial: string, onChange: (hex: string) => void, onDone?: (hex: string) => void): HTMLElement {
@@ -69,6 +82,28 @@ export function colorMenu(initial: string, onChange: (hex: string) => void, onDo
   const hex = h('input', { class: 'cm-hex', maxlength: 7, spellcheck: 'false' });
   const recents = h('div', { class: 'cm-grid' });
   const basics = h('div', { class: 'cm-grid' });
+  const saved = h('div', { class: 'cm-grid' }), matches = h('div', { class: 'cm-match' });
+  let matchFor = '';
+  function drawMatches() {
+    // tapping a match keeps the row it came from until another colour is chosen
+    if (matchFor === current || matching(matchFor || '#000000').some(([, l]) => l.includes(current)) && matchFor) return;
+    matchFor = current;
+    matches.replaceChildren(...matching(current).map(([name, list]) => h('div', { class: 'cm-mrow' }, h('span', {}, name), h('span', { class: 'cm-mcells' }, ...list.map(swatchBtn)))));
+  }
+  function drawSaved() {
+    saved.replaceChildren(...swatches().map((c) => {
+      const b = swatchBtn(c);
+      b.title = c + ' · hold to remove';
+      let t = 0, held = false;
+      const drop = () => { held = true; localStorage.setItem(SWATCH_KEY, JSON.stringify(swatches().filter((x) => x !== c))); drawSaved(); };
+      b.addEventListener('pointerdown', () => { held = false; t = window.setTimeout(drop, 600); });
+      for (const ev of ['pointerup', 'pointerleave', 'pointercancel']) b.addEventListener(ev, () => clearTimeout(t));
+      b.addEventListener('contextmenu', (e) => { e.preventDefault(); clearTimeout(t); if (!held) drop(); });
+      return b;
+    }), h('button', { class: 'cm-cell cm-add', title: 'Save this colour', onclick: () => {
+      localStorage.setItem(SWATCH_KEY, JSON.stringify([...swatches().filter((x) => x !== current), current].slice(-48))); drawSaved();
+    } }, '+'));
+  }
 
   function drawSV() {
     const ctx = sv.getContext('2d')!;
@@ -89,6 +124,7 @@ export function colorMenu(initial: string, onChange: (hex: string) => void, onDo
     hueKnob.style.left = (hue / 360) * 100 + '%';
     swatch.style.background = current;
     if (document.activeElement !== hex) hex.value = current;
+    drawMatches();
     if (emit) onChange(current);
   }
 
@@ -118,15 +154,15 @@ export function colorMenu(initial: string, onChange: (hex: string) => void, onDo
   });
   hex.addEventListener('change', () => onDone?.(current));
 
-  const swatchBtn = (c: string) => h('button', {
-    class: 'cm-cell', style: { background: c }, title: c,
-    onclick: () => { setHex(c); onDone?.(current); },
-  });
+  function swatchBtn(c: string) {
+    return h('button', { class: 'cm-cell', style: { background: c }, title: c, onclick: () => { setHex(c); onDone?.(current); } });
+  }
   function fillGrids() {
     recents.replaceChildren(...recentColors().map(swatchBtn));
     basics.replaceChildren(...BASICS.map(swatchBtn));
   }
   fillGrids();
+  drawSaved();
 
   drawSV();
   update(false);
@@ -136,6 +172,10 @@ export function colorMenu(initial: string, onChange: (hex: string) => void, onDo
     h('div', { class: 'cm-row' }, swatch, hex),
     recentColors().length ? h('div', { class: 'cm-label' }, 'Recent') : null,
     recents,
+    h('div', { class: 'cm-label' }, 'Saved · hold to remove'),
+    saved,
+    h('div', { class: 'cm-label' }, 'Matching colours'),
+    matches,
     h('div', { class: 'cm-label' }, 'Basics'),
     basics,
   );

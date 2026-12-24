@@ -3,7 +3,7 @@
 // New frame and New scene, and a scene picker.
 
 import type { Editor } from './editor';
-import { h, popover, toast } from './dom';
+import { h, popover, menuList, toast } from './dom';
 import { icons, typeSymbols } from './icons';
 import { slider, toggle } from './controls';
 import { colorMenu } from './colorMenu';
@@ -149,7 +149,7 @@ export class FrameBox {
       const el = h('div', { class: 'fr' + (i === shown ? ' current' : '') + (start ? ' scene-start' : ''), 'data-i': String(i) },
         h('div', { class: 'fr-scene' }, start ? sc!.name : ''),
         c,
-        h('div', { class: 'fr-foot' }, h('span', { class: 'fr-num' }, String(i + 1)), keys.has(i) ? h('span', { class: 'fr-key', title: 'Keyframe of the selected object' }) : null));
+        h('div', { class: 'fr-foot' }, h('span', { class: 'fr-num' }, f.name ? `${i + 1} ${f.name}` : String(i + 1)), keys.has(i) ? h('span', { class: 'fr-key', title: 'Keyframe of the selected object' }) : null));
       el.addEventListener('pointerdown', (e) => this.downFrame(e, i, el));
       return el;
     });
@@ -166,6 +166,18 @@ export class FrameBox {
     this.onionBtn.classList.toggle('active', ed.onion.on);
     this.fpsBtn.textContent = ed.fps + ' fps';
     if (this.stale.size) { clearTimeout(this.timer); this.timer = window.setTimeout(() => this.drawThumbs(), 60); }
+  }
+
+  /** Tapping the current frame again opens what can be done with it. */
+  private frameMenu(el: HTMLElement) {
+    const ed = this.ed, what = ed.book ? 'page' : 'frame';
+    let close = () => {};
+    close = popover(el, menuList([
+      { label: `Duplicate ${what}`, icon: icons.duplicate, onclick: () => ed.duplicateFrame() },
+      { label: 'Rename…', icon: icons.edit, onclick: () => void ed.renameFrame() },
+      ...(ed.book ? [] : [{ label: 'Copy previous frame here', icon: icons.duplicate, onclick: () => ed.copyPrevFrame() }]),
+      { label: `Delete ${what}`, icon: icons.trash, danger: true, onclick: () => ed.deleteFrame() },
+    ], () => close()));
   }
 
   // tap = jump; hold then drag = move the frame
@@ -205,7 +217,7 @@ export class FrameBox {
       clearTimeout(d.hold);
       const started = d.started;
       cleanup();
-      if (!started) { if (this.ed.playing) this.ed.stopPlay(); this.ed.goFrame(i); return; }
+      if (!started) { if (this.ed.playing) { this.ed.stopPlay(); this.ed.goFrame(i); } else if (i === this.ed.cur) this.frameMenu(el); else this.ed.goFrame(i); return; }
       let to = d.to;
       if (to > d.from) to--;
       if (to !== d.from) this.ed.moveFrame(d.from, to); else this.refresh();

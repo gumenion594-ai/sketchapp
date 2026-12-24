@@ -4,6 +4,7 @@ import { Editor } from './ui/editor';
 import { MovieEditor } from './ui/movieEditor';
 import { store } from './store/db';
 import { toast } from './ui/dom';
+import { loadUserFonts } from './engine/fonts';
 
 const app = document.getElementById('app')!;
 let library: Library | null = null;
@@ -42,4 +43,4 @@ navigator.storage?.persist?.().catch(() => {});
 
 window.addEventListener('beforeunload', () => { void editor?.save(); });
 
-showLibrary();
+loadUserFonts().catch(() => {}).then(showLibrary);
