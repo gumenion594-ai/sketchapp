@@ -33,6 +33,42 @@ export function pointsPath(pts: P2[], smooth: number, closed: boolean): Path2D {
   return p;
 }
 
+/** Whole outline of a Shape, Cutout or Line: its points plus any further loops (holes, merged parts). */
+export function outlinePath(p: Record<string, any>, closed = true): Path2D {
+  const path = pointsPath(p.points ?? [], p.smooth ?? 0.5, closed);
+  for (const l of (p.more ?? []) as P2[][]) if (l.length > 2) path.addPath(pointsPath(l, p.smooth ?? 0.5, true));
+  return path;
+}
+
+/** The loops of an outline, the main one first. */
+export function outlineLoops(p: Record<string, any>): P2[][] { return [p.points ?? [], ...((p.more ?? []) as P2[][])]; }
+
+/** An object's own turn, stretch and slant around its position (Text, Images and fills). */
+export function objMatrix(o: Obj): DOMMatrix | null {
+  const p = o.props;
+  if (!p || o.type === 'camera' || (p.rot === undefined && p.sx === undefined)) return null;
+  return new DOMMatrix().rotate(p.rot ?? 0).multiply(new DOMMatrix([1, 0, p.sk ?? 0, 1, 0, 0])).scale(p.sx ?? 1, p.sy ?? 1);
+}
+
+/** Points along a smooth path, about `step` apart. */
+export function samplePath(pts: P2[], smooth: number, closed: boolean, step = 3): P2[] {
+  const n = pts.length, out: P2[] = [];
+  if (n < 2) return pts.slice();
+  const t = Math.max(0, Math.min(1, smooth)) * 0.5;
+  const at = (i: number) => closed ? pts[(i + n) % n] : pts[Math.max(0, Math.min(n - 1, i))];
+  for (let i = 0; i < (closed ? n : n - 1); i++) {
+    const p0 = at(i - 1), p1 = at(i), p2 = at(i + 1), p3 = at(i + 2);
+    const c1 = { x: p1.x + (p2.x - p0.x) * t / 1.5, y: p1.y + (p2.y - p0.y) * t / 1.5 }, c2 = { x: p2.x - (p3.x - p1.x) * t / 1.5, y: p2.y - (p3.y - p1.y) * t / 1.5 };
+    const m = Math.max(1, Math.ceil(Math.hypot(p2.x - p1.x, p2.y - p1.y) / step));
+    for (let k = 0; k < m; k++) {
+      const u = k / m, v = 1 - u, a = v * v * v, b = 3 * v * v * u, c = 3 * v * u * u, d = u * u * u;
+      out.push({ x: a * p1.x + b * c1.x + c * c2.x + d * p2.x, y: a * p1.y + b * c1.y + c * c2.y + d * p2.y });
+    }
+  }
+  out.push(closed ? { ...pts[0] } : { ...pts[n - 1] });
+  return out;
+}
+
 /** Turns a drawn stroke into a few control points (Ramer-Douglas-Peucker; fixed algorithm). */
 export function simplifyStroke(pts: P2[], tolerance: number, closed: boolean): P2[] {
   if (pts.length < 3) return pts.slice();
@@ -175,6 +211,7 @@ export function drawLook(o: Obj, ctx: AnyCtx, area: Rect, scale: number, parent?
     case 'noise': drawNoise(o, p, ctx, area); break;
     case 'hatching':
       if (p.mode === 'shape' && followsShape(parent)) drawShapeRings(o, parent!, ctx, area);
+      else if (p.mode === 'line' && parent?.type === 'line' && parent.props?.points?.length > 1) drawShapeRings(o, parent, ctx, area);
       else drawHatching(p, ctx, area, scale);
       break;
     case 'fractal': drawFractal(o, p, ctx, area); break;
@@ -184,11 +221,12 @@ export function drawLook(o: Obj, ctx: AnyCtx, area: Rect, scale: number, parent?
       ctx.lineWidth = p.thickness;
       ctx.lineCap = 'round'; ctx.lineJoin = 'round';
       ctx.strokeStyle = p.color || '#000';
-      ctx.stroke(pointsPath(pts, p.smooth ?? 0.5, false));
+      ctx.stroke(outlinePath(p, false));
       break;
     }
     case 'text': {
       if (!p.text) break;
+      if (parent?.type === 'line' && parent.props?.points?.length > 1) { drawTextOnLine(o, parent, ctx); break; }
       ctx.fillStyle = p.color || '#000';
       ctx.font = textFont(p);
       ctx.textBaseline = 'top';
@@ -207,12 +245,12 @@ export function drawLook(o: Obj, ctx: AnyCtx, area: Rect, scale: number, parent?
 }
 
 /** Draws where an object's children may show (opaque = show). */
-export function drawMask(o: Obj, ctx: AnyCtx, area: Rect, scale: number, work: Rect): void {
+export function drawMask(o: Obj, ctx: AnyCtx, area: Rect, scale: number, work: Rect, parent?: Obj): void {
   const p = (o.props ?? {}) as Record<string, any>;
   ctx.fillStyle = '#000';
   switch (o.type) {
     case 'shape':
-      if (p.points?.length > 2) ctx.fill(pointsPath(p.points, p.smooth ?? 0.5, true));
+      if (p.points?.length > 2) ctx.fill(outlinePath(p));
       break;
     case 'cutout': {
       // everything except the region
@@ -222,23 +260,60 @@ export function drawMask(o: Obj, ctx: AnyCtx, area: Rect, scale: number, work: R
       ctx.restore();
       if (p.points?.length > 2) {
         ctx.globalCompositeOperation = 'destination-out';
-        ctx.fill(pointsPath(p.points, p.smooth ?? 0.5, true));
+        ctx.fill(outlinePath(p));
         ctx.globalCompositeOperation = 'source-over';
       }
       break;
     }
     case 'line': {
       if (!p.points?.length) break;
-      ctx.lineWidth = Math.max(p.thickness || 0, 0.01);
+      if (!(p.thickness > 0)) break;
+      ctx.lineWidth = p.thickness;
       ctx.lineCap = 'round'; ctx.lineJoin = 'round';
       ctx.strokeStyle = '#000';
-      ctx.stroke(pointsPath(p.points, p.smooth ?? 0.5, false));
+      ctx.stroke(outlinePath(p, false));
       break;
     }
     default:
       if (FILL_TYPES.includes(o.type)) ctx.fillRect(area.x - 4, area.y - 4, area.w + 8, area.h + 8);
-      else drawLook(o, ctx, area, scale);
+      else drawLook(o, ctx, area, scale, parent);
   }
+}
+
+/** Text that follows its parent Line, letter by letter. */
+function drawTextOnLine(o: Obj, line: Obj, ctx: AnyCtx) {
+  const p = o.props as Record<string, any>, lp = line.props as Record<string, any>;
+  const path = samplePath(lp.points, lp.smooth ?? 0.5, false, 2).map((q) => ({ x: q.x + line.x, y: q.y + line.y }));
+  const at = [0];
+  for (let i = 1; i < path.length; i++) at.push(at[i - 1] + Math.hypot(path[i].x - path[i - 1].x, path[i].y - path[i - 1].y));
+  const L = at[at.length - 1];
+  ctx.save();
+  ctx.translate(-o.x, -o.y); // its place comes from the Line
+  ctx.font = textFont(p);
+  ctx.fillStyle = p.color || '#000';
+  ctx.textBaseline = 'alphabetic'; ctx.textAlign = 'left';
+  const text = String(p.text).replace(/\n/g, ' '), W = ctx.measureText(text).width;
+  const start = (p.along ?? 0) * L + (p.align === 'center' ? (L - W) / 2 : p.align === 'right' ? L - W : 0);
+  const lift = (lp.thickness || 0) / 2 + (p.lift ?? 4);
+  let k = 1;
+  const letters = Array.from(text);
+  let done = '';
+  for (const c of letters) {
+    const x0 = ctx.measureText(done).width;
+    done += c;
+    const mid = start + (x0 + ctx.measureText(done).width) / 2;
+    if (mid < 0 || mid > L) continue;
+    while (k < at.length - 1 && at[k] < mid) k++;
+    const a = path[k - 1], b = path[k], f = (mid - at[k - 1]) / (at[k] - at[k - 1] || 1);
+    // direction taken over a letter's width, so letters don't jitter on small bends
+    const s0 = path[Math.max(0, k - 5)], s1 = path[Math.min(path.length - 1, k + 4)];
+    ctx.save();
+    ctx.translate(a.x + (b.x - a.x) * f, a.y + (b.y - a.y) * f);
+    ctx.rotate(Math.atan2(s1.y - s0.y, s1.x - s0.x));
+    ctx.fillText(c, -(mid - start - x0), -lift);
+    ctx.restore();
+  }
+  ctx.restore();
 }
 
 export function textFont(p: Record<string, any>) {
@@ -382,7 +457,8 @@ export function followsShape(parent?: Obj): boolean {
 /** Draws the rings with ctx set up for `o` (translated by o.x/o.y). Children are clipped by the parent's grandparent, not the parent. */
 export function drawShapeRings(o: Obj, parent: Obj, ctx: AnyCtx, area: Rect, solid = false) {
   const p = (o.props ?? {}) as Record<string, any>, pp = (parent.props ?? {}) as Record<string, any>;
-  const pts = pp.points as P2[];
+  const isLine = parent.type === 'line';
+  let pts = pp.points as P2[];
   const sp = Math.max(2, p.spacing ?? 16), th = Math.max(0.3, p.thickness ?? 2);
   const dx = parent.x - o.x, dy = parent.y - o.y;
   let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
@@ -391,11 +467,17 @@ export function drawShapeRings(o: Obj, parent: Obj, ctx: AnyCtx, area: Rect, sol
   const far = Math.max(area.x + area.w - x0, x1 - area.x, area.y + area.h - y0, y1 - area.y, 0);
   const n = Math.min(600, Math.ceil(far / sp) + 1);
   const path = new Path2D();
-  path.addPath(pointsPath(pts, pp.smooth ?? 0.5, true), new DOMMatrix().translate(dx, dy));
+  if (isLine) {
+    // the ends run on straight, so the strokes cross the whole parent
+    pts = samplePath(pts, pp.smooth ?? 0.5, false, 6);
+    const ext = (q: P2, r: P2) => { const l = Math.hypot(q.x - r.x, q.y - r.y) || 1; return { x: q.x + (q.x - r.x) / l * far * 2, y: q.y + (q.y - r.y) / l * far * 2 }; };
+    pts = [ext(pts[0], pts[Math.min(3, pts.length - 1)]), ...pts, ext(pts[pts.length - 1], pts[Math.max(0, pts.length - 4)])];
+    path.addPath(pointsPath(pts, 0, false), new DOMMatrix().translate(dx, dy));
+  } else path.addPath(outlinePath(pp), new DOMMatrix().translate(dx, dy));
   const cv = ctx.canvas as OffscreenCanvas;
   const buf = new OffscreenCanvas(cv.width, cv.height).getContext('2d')!;
   buf.setTransform(ctx.getTransform());
-  buf.lineJoin = 'miter'; buf.miterLimit = 60;
+  buf.lineJoin = isLine ? 'round' : 'miter'; buf.miterLimit = 60;
   buf.strokeStyle = buf.fillStyle = solid ? '#000' : (p.color || '#1d1d1f');
   for (let k = n; k >= 1; k--) {
     const d = k * sp;
@@ -405,7 +487,8 @@ export function drawShapeRings(o: Obj, parent: Obj, ctx: AnyCtx, area: Rect, sol
     buf.lineWidth = Math.max(0.01, 2 * d - th); buf.stroke(path);
   }
   // the fat strokes also reach inside the outline: keep only what's outside
-  buf.fill(path);
+  if (!isLine) buf.fill(path);
+  else if (!(pp.thickness > 0)) { buf.globalCompositeOperation = 'source-over'; buf.lineWidth = th; buf.stroke(path); }
   ctx.save();
   if (!solid) ctx.globalAlpha *= p.opacity ?? 1;
   ctx.setTransform(1, 0, 0, 1, 0, 0);
@@ -603,7 +686,7 @@ export function effectReach(o: Obj, scale: number): number {
     case 'blur': return Math.ceil(Math.max(0, (p.amount ?? 8) * scale) * 3) + 2;
     case 'edges': return 2;
     case 'pixelate': return Math.ceil(Math.max(1, (p.size ?? 12) * scale)) * 2 + 2;
-    case 'simplify': return p.coloring === 'keep' ? Infinity : Math.round(Math.max(0, p.amount ?? 6) * scale) * 3 + 2;
+    case 'simplify': return p.coloring === 'keep' || p.speck > 0 ? Infinity : Math.round(Math.max(0, p.amount ?? 6) * scale) * 3 + 2;
     default: return 0;
   }
 }
@@ -716,6 +799,8 @@ function simplifyPixels(d: Uint8ClampedArray, W: number, H: number, p: Record<st
   const pal: string[] = Array.isArray(p.palette) ? p.palette : ['#111111', '#c0392b', '#f1c40f', '#ffffff', '#3498db', '#2ecc71'];
   const grp = new Uint8Array(W * H);
   for (let i = 0; i < W * H; i++) { let g = 0; while (g < th.length && lum[i] >= th[g]) g++; grp[i] = g; }
+  const speck = Math.round((p.speck ?? 0) * scale);
+  if (speck > 1) dropSpecks(grp, W, H, speck * speck);
   let cols: [number, number, number][];
   if (coloring === 'keep') {
     const sum = Array.from({ length: groups }, () => [0, 0, 0, 0]);
@@ -724,6 +809,23 @@ function simplifyPixels(d: Uint8ClampedArray, W: number, H: number, p: Record<st
   } else if (coloring === 'palette') cols = Array.from({ length: groups }, (_, g) => hexRgb(pal[g % pal.length]));
   else cols = Array.from({ length: groups }, (_, g) => { const v = (g / (groups - 1)) * 255; return [v, v, v] as [number, number, number]; });
   for (let i = 0; i < W * H; i++) { const c = cols[grp[i]]; d[i * 4] = c[0]; d[i * 4 + 1] = c[1]; d[i * 4 + 2] = c[2]; }
+}
+
+/** Patches with fewer than `min` pixels take over the group around them. */
+function dropSpecks(g: Uint8Array, W: number, H: number, min: number) {
+  const seen = new Uint8Array(W * H), q = new Int32Array(W * H);
+  for (let s = 0; s < g.length; s++) {
+    if (seen[s]) continue;
+    let head = 0, tail = 0, around = -1;
+    const v = g[s];
+    q[tail++] = s; seen[s] = 1;
+    while (head < tail) {
+      const i = q[head++], x = i % W;
+      const go = (j: number) => { if (g[j] === v) { if (!seen[j]) { seen[j] = 1; q[tail++] = j; } } else if (around < 0 || seen[j]) around = g[j]; };
+      if (x) go(i - 1); if (x < W - 1) go(i + 1); if (i >= W) go(i - W); if (i < W * H - W) go(i + W);
+    }
+    if (tail < min && around >= 0) for (let k = 0; k < tail; k++) g[q[k]] = around;
+  }
 }
 
 function boxBlur(src: Float32Array<ArrayBufferLike>, W: number, H: number, r: number, horiz: boolean): Float32Array<ArrayBufferLike> {

@@ -502,3 +502,13 @@ button.nd-type { color: inherit; }
 /* colour circle swipe readout */
 .color-swipe { position: fixed; z-index: 60; pointer-events: none; padding: 5px 10px 5px 28px; border-radius: 14px; background: rgba(20,21,24,.92); color: #fff; font-size: 12px; white-space: nowrap; }
 .color-swipe::before { content: ''; position: absolute; left: 8px; top: 50%; width: 14px; height: 14px; margin-top: -7px; border-radius: 50%; background: var(--c, #000); box-shadow: 0 0 0 1px rgba(255,255,255,.5); }
+
+.xf-note { position: absolute; top: 14px; left: 50%; transform: translateX(-50%); padding: 5px 12px; border-radius: 9px; background: var(--panel); border: 1px solid var(--line2); font-size: 13px; opacity: 0; transition: opacity .15s; pointer-events: none; z-index: 6; }
+.xf-note.show { opacity: 1; }
+.lasso-bar { max-width: calc(100% - 24px); flex-wrap: wrap; justify-content: center; width: max-content; }
+.ms-body { display: flex; flex-direction: column; gap: 10px; }
+.ms-view { max-width: 100%; border-radius: 8px; align-self: center; background: #fff; }
+.dialog:has(.ms-body) { width: min(620px, 94vw); max-width: 94vw; max-height: 94vh; overflow: auto; }
+.dialog:has(.ms-body) { display: flex; flex-direction: column; overflow: hidden; }
+.dialog .ms-body { overflow: auto; min-height: 0; flex: 1; }
+.dialog .ms-view { flex: none; }

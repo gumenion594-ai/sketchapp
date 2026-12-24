@@ -135,6 +135,54 @@ export class TileLayer {
   }
 }
 
+/** Exact box of the visible pixels of a layer (layer coords), or null when it is empty. */
+export function tightBounds(l: TileLayer): { x0: number; y0: number; x1: number; y1: number } | null {
+  let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+  for (const [k, t] of l.tiles) {
+    const [tx, ty] = parseKey(k), X = tx * TILE, Y = ty * TILE;
+    if (X >= x0 && Y >= y0 && X + TILE <= x1 && Y + TILE <= y1) continue; // can't make the box bigger
+    const d = t.getContext('2d')!.getImageData(0, 0, TILE, TILE).data;
+    for (let y = 0; y < TILE; y++) {
+      const o = y * TILE * 4 + 3;
+      let a = 0; while (a < TILE && d[o + a * 4] < 3) a++;
+      if (a === TILE) continue;
+      let b = TILE - 1; while (d[o + b * 4] < 3) b--;
+      x0 = Math.min(x0, X + a); x1 = Math.max(x1, X + b + 1); y0 = Math.min(y0, Y + y); y1 = Math.max(y1, Y + y + 1);
+    }
+  }
+  return x1 > x0 ? { x0, y0, x1, y1 } : null;
+}
+
+/** The layer's visible pixels as one picture. */
+export function layerPicture(l: TileLayer, b: { x0: number; y0: number; x1: number; y1: number }): OffscreenCanvas {
+  const c = new OffscreenCanvas(Math.max(1, Math.ceil(b.x1 - b.x0)), Math.max(1, Math.ceil(b.y1 - b.y0))), g = c.getContext('2d')!;
+  for (const [k, t] of l.tiles) { const [tx, ty] = parseKey(k); g.drawImage(t, tx * TILE - b.x0, ty * TILE - b.y0); }
+  return c;
+}
+
+/** Draws a picture into a layer through a matrix (layer coords). */
+export function drawInto(l: TileLayer, pic: OffscreenCanvas, m: DOMMatrix, before?: (key: string) => void, alpha = 1) {
+  const q = [[0, 0], [pic.width, 0], [0, pic.height], [pic.width, pic.height]].map(([x, y]) => new DOMPoint(x, y).matrixTransform(m));
+  const xs = q.map((v) => v.x), ys = q.map((v) => v.y);
+  l.forRect(Math.floor(Math.min(...xs)) - 1, Math.floor(Math.min(...ys)) - 1, Math.ceil(Math.max(...xs)) + 1, Math.ceil(Math.max(...ys)) + 1, true, (g, _x, _y, key) => {
+    before?.(key);
+    g.save();
+    g.imageSmoothingQuality = 'high'; g.globalAlpha = alpha;
+    g.transform(m.a, m.b, m.c, m.d, m.e, m.f);
+    g.drawImage(pic, 0, 0);
+    g.restore();
+  });
+}
+
+/** A copy of a layer, moved, resized or turned (layer coords). */
+export function transformLayer(l: TileLayer, m: DOMMatrix): TileLayer {
+  const out = new TileLayer(), b = tightBounds(l);
+  if (!b) return out;
+  drawInto(out, layerPicture(l, b), m.translate(b.x0, b.y0));
+  for (const [k, t] of [...out.tiles]) if (tileIsEmpty(t)) out.tiles.delete(k);
+  return out;
+}
+
 /** True if a tile has no visible pixels. */
 export function tileIsEmpty(t: TileCanvas): boolean {
   const d = t.getContext('2d')!.getImageData(0, 0, TILE, TILE).data;

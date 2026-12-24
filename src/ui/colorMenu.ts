@@ -38,6 +38,12 @@ export function hsvToRgb(hh: number, s: number, v: number): [number, number, num
   return [(r + m) * 255, (g + m) * 255, (b + m) * 255];
 }
 
+/** Hue 0..360, saturation and lightness 0..1. */
+export function hsl(hh: number, s: number, l: number): [number, number, number] {
+  const v = l + s * Math.min(l, 1 - l);
+  return hsvToRgb(((hh % 360) + 360) % 360, v ? 2 * (1 - l / v) : 0, v);
+}
+
 const RECENT_KEY = 'sketchapp.recentColors';
 export function recentColors(): string[] {
   try { return JSON.parse(localStorage.getItem(RECENT_KEY) || '[]'); } catch { return []; }

@@ -42,6 +42,16 @@ export class History {
     return s.label;
   }
 
+  get size() { return this.undoStack.length; }
+
+  /** Makes the last `n` steps one step. */
+  merge(n: number, label: string) {
+    if (n < 2) return;
+    const st = this.undoStack.splice(-n);
+    this.undoStack.push({ label, undo: () => { for (let i = st.length - 1; i >= 0; i--) st[i].undo(); }, redo: () => { for (const s of st) s.redo(); } });
+    this.onChange();
+  }
+
   get canUndo() { return this.undoStack.length > 0; }
   get canRedo() { return this.redoStack.length > 0; }
 }

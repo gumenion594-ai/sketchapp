@@ -13,21 +13,29 @@ import { sceneTransitionAt, composeAnimFrame } from '../engine/animFrames';
 import { SoundEditor } from './soundEditor';
 import { AudioBank, audioContext, soundClips, scheduleClips, renderMix, wavBlob, defaultSoundProps, Clip, SoundProps } from '../engine/audio';
 import { TRANSITIONS } from '../engine/transitions';
-import { TileLayer, TILE, snapshotBefore, snapshotAfter, tileFromSnapshot, tileIsEmpty, parseKey, makeTile, TileCanvas, tileId, setTileId, markShared } from '../engine/tiles';
+import { TileLayer, TILE, snapshotBefore, snapshotAfter, tileFromSnapshot, tileIsEmpty, parseKey, tightBounds as layerBounds, layerPicture, drawInto, transformLayer, makeTile, TileCanvas, tileId, setTileId, markShared } from '../engine/tiles';
 import { Stroke, PenSettings, BrushDef, BUILTIN_BRUSHES, ERASER, Pt, onTipLoaded, preloadTips } from '../engine/brushes';
 import { brushEditor, allBrushes } from './brushEditor';
 import { floodMask, paintMask, FillPaint } from '../engine/fill';
-import { effectReach, pointsPath, simplifyStroke, textBounds, EFFECTS, PATH_TYPES, setImageLoadedCallback } from '../engine/objects';
+import { findAreas, traceMask, toOutline, FoundArea } from '../engine/trace';
+import { extractLines, LINE_DEFAULTS } from '../engine/lines';
+import { getImage, effectReach, outlinePath, outlineLoops, objMatrix, FILL_TYPES, simplifyStroke, textBounds, EFFECTS, PATH_TYPES, setImageLoadedCallback } from '../engine/objects';
 import { splitVideo, setVideoReadyCallback, videoBlobs, setVideoBlob } from '../engine/video';
-import { Renderer, RenderEnv, workRect, renderExport, renderExportArea, sampleColor, renderFrame, cameraRect, findCamera } from '../engine/render';
+import { eraseId, Renderer, RenderEnv, workRect, renderExport, renderExportArea, sampleColor, renderFrame, cameraRect, findCamera } from '../engine/render';
 import { History } from '../engine/history';
 import { store, TileRecord } from '../store/db';
 import { h, toast, popover, prompt, dialog } from './dom';
 import { icon, icons, typeIcon } from './icons';
-import { colorMenu, pushRecent, hexToRgb, rgbToHex } from './colorMenu';
+import { colorMenu, pushRecent, hexToRgb, rgbToHex, hsl } from './colorMenu';
 import { slider, toggle } from './controls';
 
-type HandleKind = 'symCenter' | 'symAngle' | 'vp' | 'pt' | 'g0' | 'g1' | 'hc';
+type HandleKind = 'symCenter' | 'symAngle' | 'vp' | 'pt' | 'g0' | 'g1' | 'hc' | 'xf' | 'sphere';
+/** Transform handles, by index: corners, sides, turn. */
+const XF = ['tl', 'tr', 'br', 'bl', 't', 'r', 'b', 'l', 'rot'] as const;
+/** What the eraser works on besides Drawings (with an erase mask). */
+const ERASABLE: ObjType[] = ['text', 'image', 'shape', 'cutout', 'line', 'color', 'gradient', 'pattern', 'noise', 'hatching', 'fractal', 'effect'];
+/** Pixels copied with the lasso; can be pasted in any document. */
+let clipboard: { canvas: OffscreenCanvas; x: number; y: number } | null = null;
 type Tool = 'pen' | 'eraser' | 'picker' | 'move' | 'lasso' | 'shape' | 'fill';
 type ShapeKind = 'circle' | 'ellipse' | 'square' | 'line' | 'points';
 
@@ -44,7 +52,8 @@ interface Settings {
   straighten: { on: boolean; snapAngle: boolean; leaveCurves: boolean; taper: boolean };
   /** Clean curves: amount 0..1. */
   clean: { on: boolean; amount: number; keepCorners: boolean };
-  fill: { mode: 'color' | 'gradient'; color2: string; tolerance: number; grow: number; gap: number };
+  fill: { mode: 'color' | 'gradient'; color2: string; tolerance: number; grow: number; gap: number; asShape: boolean };
+  eraserKind: 'hard' | 'soft' | 'pressure';
   symmetry: { mode: 'off' | 'line' | 'radial'; angle: number; count: number };
   perspective: { mode: 0 | 1 | 2 | 3 };
   /** Shadow and light pen tint, per brush id. */
@@ -69,7 +78,8 @@ function loadSettings(): Settings {
     shape: 'circle', pointsSmooth: 0.5,
     straighten: { on: false, snapAngle: true, leaveCurves: false, taper: false },
     clean: { on: false, amount: 0.4, keepCorners: true },
-    fill: { mode: 'color', color2: '#ffffff', tolerance: 24, grow: 1, gap: 8 },
+    fill: { mode: 'color', color2: '#ffffff', tolerance: 24, grow: 1, gap: 8, asShape: true },
+    eraserKind: 'pressure',
     symmetry: { mode: 'off', angle: 90, count: 6 },
     perspective: { mode: 0 },
     tints: {},
@@ -85,6 +95,29 @@ function loadSettings(): Settings {
     };
   } catch { /* ignore */ }
   return def;
+}
+
+/** The erasers: hard keeps one size, soft fades out, pressure gets bigger and stronger as you press. */
+const ERASERS: Record<Settings['eraserKind'], Partial<BrushDef>> = {
+  hard: { hardness: 0.98, sizePressure: 0, opacityPressure: 0 },
+  soft: { hardness: 0.1, spacing: 0.06, sizePressure: 0, opacityPressure: 0.6 },
+  pressure: {},
+};
+
+/** A row of buttons where one is on. */
+function seg(opts: [string, string][], value: string, on: (v: string) => void): HTMLElement {
+  const el = h('div', { class: 'seg' }, ...opts.map(([v, label]) => h('button', { class: 'seg-btn' + (v === value ? ' active' : ''), onclick: (e: Event) => {
+    el.querySelectorAll('.seg-btn').forEach((b) => b.classList.remove('active'));
+    (e.currentTarget as HTMLElement).classList.add('active');
+    on(v);
+  } }, label)));
+  return el;
+}
+
+function boxOf(pts: { x: number; y: number }[]): Area {
+  let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+  for (const q of pts) { x0 = Math.min(x0, q.x); y0 = Math.min(y0, q.y); x1 = Math.max(x1, q.x); y1 = Math.max(y1, q.y); }
+  return { x0, y0, x1, y1 };
 }
 
 interface TouchInfo { id: number; x: number; y: number; sx: number; sy: number }
@@ -172,7 +205,10 @@ export class Editor {
       this.cur = Math.max(0, Math.min(this.frames.length - 1, data.current ?? 0));
       this.fps = data.fps ?? 12;
       this.onion = { ...DEFAULT_ONION, ...(data.onion ?? {}) };
-      for (const f of this.frames) walk(f.root, (o) => { if (o.type === 'drawing') f.layers.set(o.id, new TileLayer()); });
+      for (const f of this.frames) {
+        walk(f.root, (o) => { if (o.type === 'drawing') f.layers.set(o.id, new TileLayer()); });
+        for (const k of Object.keys(f.tiles ?? {})) if (k.endsWith('~e')) f.layers.set(k, new TileLayer());
+      }
       this.root = this.frames[this.cur].root;
       this.layers = this.frames[this.cur].layers;
     }
@@ -213,14 +249,16 @@ export class Editor {
   private fillDrag: { pointerId: number; start: DOMPoint; cur: DOMPoint } | null = null;
   private lassoPath: { pointerId: number; pts: { x: number; y: number }[] } | null = null;
   private floating: {
-    objId: string; canvas: OffscreenCanvas; x: number; y: number; dx: number; dy: number;
-    poly: { x: number; y: number }[]; before: Map<string, TileCanvas | null>; dup?: boolean;
-    drag: { pointerId: number; sx: number; sy: number; dx0: number; dy0: number } | null;
+    objId: string; canvas: OffscreenCanvas; x: number; y: number;
+    /** Where the selection is now, from where it was lifted (the Drawing's coordinates). */
+    t: DOMMatrix;
+    poly: { x: number; y: number }[]; before: Map<string, TileCanvas | null>; dup?: boolean; label?: string;
   } | null = null;
   private handleDrag: { pointerId: number; kind: HandleKind; index: number; before?: Obj } | null = null;
   /** A Shape, Cutout or Line waiting for its outline to be drawn with the next stroke. */
   private outlineFor: string | null = null;
   private lassoBar!: HTMLElement;
+  private xfNote!: HTMLElement;
 
   // ---------- loading ----------
   async loadTiles(records: TileRecord[]) {
@@ -267,6 +305,7 @@ export class Editor {
       return;
     }
     await Promise.all(records.map(async (r) => {
+      if (r.obj.endsWith('~e') && !this.layers.has(r.obj)) this.layers.set(r.obj, new TileLayer());
       const layer = this.layers.get(r.obj);
       if (!layer) return;
       const bmp = await createImageBitmap(r.blob);
@@ -288,7 +327,8 @@ export class Editor {
       exporting: this.exportView, clipToCanvas: this.exportView,
       stroke: this.stroke ? { objId: this.stroke.objId, stroke: this.stroke.stroke }
         : this.pointsDraft ? { objId: this.pointsDraft.objId, stroke: this.pointsDraft.stroke } : null,
-      floating: this.floating ? { objId: this.floating.objId, canvas: this.floating.canvas, x: this.floating.x + this.floating.dx, y: this.floating.y + this.floating.dy } : null,
+      floating: this.floating ? { objId: this.floating.objId, canvas: this.floating.canvas, m: this.floating.t.translate(this.floating.x, this.floating.y) } : null,
+      live: this.xform?.target === 'obj' ? { ids: this.xform.ids, m: this.xform.m } : null,
       videoAt: (o) => this.videoIndex(o, this.shownFrame()),
     };
   }
@@ -619,6 +659,8 @@ export class Editor {
   private frameFrom(root: Obj, src: LiveFrame): LiveFrame {
     const layers = new Map<string, TileLayer>();
     walk(root, (o) => {
+      const er = src.layers.get(eraseId(o.id));
+      if (er?.tiles.size) layers.set(eraseId(o.id), er.share());
       if (o.type !== 'drawing') return;
       const l = src.layers.get(o.id);
       layers.set(o.id, l ? l.share() : new TileLayer());
@@ -940,7 +982,15 @@ export class Editor {
     if (this.paged) this.frameBox?.invalidate([this.frames[this.cur].id]);
     this.docDirty = true;
     clearTimeout(this.saveTimer);
-    this.saveTimer = window.setTimeout(() => this.save(), 1500);
+    this.autosave();
+  }
+
+  /** Saves a moment after the last change, but never in the middle of a stroke, a selection or a drag. */
+  private autosave() {
+    this.saveTimer = window.setTimeout(() => {
+      if (this.stroke || this.floating || this.pointsDraft || this.xform || this.moveDrag || this.handleDrag || this.lassoPath || this.outlineDraft) this.autosave();
+      else void this.save();
+    }, 1500);
   }
 
   // ---------- DOM ----------
@@ -988,10 +1038,8 @@ export class Editor {
     this.stage.getContext('2d', { desynchronized: true });
     if (PERF) (PERF as any).ed = this;
     this.zoomLabel = h('button', { class: 'zoom-label', title: 'Tap to fit to screen', onclick: () => this.fit() });
-    this.lassoBar = h('div', { class: 'lasso-bar' },
-      h('button', { class: 'btn small', onclick: () => this.duplicateFloating() }, h('span', { class: 'ic', html: icons.duplicate }), 'Duplicate'),
-      h('button', { class: 'btn small', onclick: () => this.deleteFloating() }, h('span', { class: 'ic', html: icons.trash }), 'Delete'),
-      h('button', { class: 'btn small primary', onclick: () => { this.dropFloating(); this.requestRender(); } }, h('span', { class: 'ic', html: icons.check }), 'Done'));
+    this.lassoBar = h('div', { class: 'lasso-bar' });
+    this.xfNote = h('div', { class: 'xf-note' });
     const exitEV = h('button', { class: 'exit-ev', onclick: () => this.setExportView(false) }, h('span', { html: icons.close, class: 'ic' }), 'Exit export view');
     this.ovLabel = h('span', { class: 'ov-name' });
     const ovBar = h('div', { class: 'ov-bar' },
@@ -1000,7 +1048,7 @@ export class Editor {
     const viewMode = h('div', { class: 'view-mode', role: 'group', 'aria-label': 'View mode' },
       h('button', { class: 'vm-btn active', 'aria-pressed': 'true' }, '2D'),
       h('button', { class: 'vm-btn', 'aria-pressed': 'false', onclick: () => toast('3D view comes in a later version') }, '3D'));
-    this.stageWrap = h('div', { class: 'stage-wrap' }, this.stage, this.zoomLabel, exitEV, ovBar, viewMode, this.lassoBar);
+    this.stageWrap = h('div', { class: 'stage-wrap' }, this.stage, this.zoomLabel, exitEV, ovBar, viewMode, this.lassoBar, this.xfNote);
 
     // objects panel
     this.paramBox = h('div', { class: 'params' });
@@ -1275,7 +1323,7 @@ export class Editor {
       ctx.strokeStyle = '#FF4D4D';
       ctx.strokeRect(0, 0, this.meta.width, this.meta.height);
       // selection outline for the Move tool
-      if (this.settings.tool === 'move') this.drawSelectionBox(ctx, scale, dpr);
+      if (this.settings.tool === 'move' && !this.xformBox()) this.drawSelectionBox(ctx, scale, dpr);
     }
     if (!this.exportView) this.drawGuides(ctx, m, scale, dpr, wr);
     ctx.setTransform(1, 0, 0, 1, 0, 0);
@@ -1418,6 +1466,9 @@ export class Editor {
     if (o.type === 'drawing') {
       const l = layers.get(o.id);
       if (l) { s += '|'; for (const [k, t] of l.tiles) s += k + ':' + this.canvasTag(t) + ';'; }
+    } else {
+      const l = layers.get(eraseId(o.id));
+      if (l) for (const [k, t] of l.tiles) s += '~' + k + ':' + this.canvasTag(t);
     }
     return s;
   }
@@ -1522,8 +1573,8 @@ export class Editor {
     const fl = this.floating;
     if (fl) {
       const o = findObj(this.root, fl.objId);
-      const ox = (o?.x ?? 0) + fl.dx, oy = (o?.y ?? 0) + fl.dy;
-      ctx.beginPath(); fl.poly.forEach((q, i) => (i ? ctx.lineTo(q.x + ox, q.y + oy) : ctx.moveTo(q.x + ox, q.y + oy))); ctx.closePath();
+      const fm = new DOMMatrix().translate(o?.x ?? 0, o?.y ?? 0).multiply(fl.t);
+      ctx.beginPath(); fl.poly.forEach((q0, i) => { const q = new DOMPoint(q0.x, q0.y).matrixTransform(fm); if (i) ctx.lineTo(q.x, q.y); else ctx.moveTo(q.x, q.y); }); ctx.closePath();
       ctx.lineWidth = 1.5 * px; ctx.setLineDash([6 * px, 4 * px]);
       ctx.strokeStyle = '#fff'; ctx.stroke();
       ctx.lineDashOffset = 5 * px; ctx.strokeStyle = '#4C8DFF'; ctx.stroke(); ctx.setLineDash([]); ctx.lineDashOffset = 0;
@@ -1539,15 +1590,29 @@ export class Editor {
       const sp = so.props ?? {};
       if (!sp.points?.length) continue;
       ctx.save(); ctx.translate(so.x, so.y);
-      const path = pointsPath(sp.points, sp.smooth ?? 0.5, so.type !== 'line');
+      const path = outlinePath(sp, so.type !== 'line');
       ctx.lineWidth = 1.5 * px; ctx.setLineDash([6 * px, 4 * px]);
       ctx.strokeStyle = '#ffffff'; ctx.stroke(path);
       ctx.lineDashOffset = 5 * px; ctx.strokeStyle = so.type === 'cutout' ? '#FF4D8D' : '#4C8DFF'; ctx.stroke(path);
       ctx.setLineDash([]); ctx.lineDashOffset = 0;
       ctx.restore();
     }
-    for (const hd of this.handles()) {
-      if (hd.kind === 'pt') dot(hd.x, hd.y, hd.index === this.lastPoint ? 7 : 5.5, hd.index === this.lastPoint ? '#FFB547' : '#4C8DFF');
+    const hds = this.handles();
+    const many = hds.length > 60 ? 0.55 : 1; // lots of points: smaller dots
+    const xb = this.xformBox();
+    if (xb && hds.some((q) => q.kind === 'xf')) {
+      ctx.lineWidth = 1.5 * px; ctx.strokeStyle = '#4C8DFF'; ctx.setLineDash([6 * px, 4 * px]);
+      ctx.strokeRect(xb.x0, xb.y0, xb.x1 - xb.x0, xb.y1 - xb.y0); ctx.setLineDash([]);
+    }
+    const xfDot = (hd: { index: number; x: number; y: number }) => {
+      if (XF[hd.index] === 'rot') { dot(hd.x, hd.y, 7, '#35C38A'); return; }
+      const r = (hd.index < 4 ? 6 : 5) * px;
+      ctx.fillStyle = '#fff'; ctx.fillRect(hd.x - r, hd.y - r, r * 2, r * 2);
+      ctx.lineWidth = 2 * px; ctx.strokeStyle = '#4C8DFF'; ctx.strokeRect(hd.x - r, hd.y - r, r * 2, r * 2);
+    };
+    for (const hd of hds) {
+      if (hd.kind === 'pt') { const on = this.ptSel ? this.ptSel.has(hd.index) : hd.index === this.lastPoint; dot(hd.x, hd.y, (on ? 7 : 5.5) * many, on ? '#FFB547' : '#4C8DFF'); }
+      else if (hd.kind === 'xf') xfDot(hd);
       else if (hd.kind === 'g0' || hd.kind === 'g1') dot(hd.x, hd.y, 7, hd.kind === 'g0' ? (this.selected.props?.c0 ?? '#4C8DFF') : (this.selected.props?.c1 ?? '#fff'));
       else if (hd.kind === 'hc') dot(hd.x, hd.y, 6, '#4C8DFF');
     }
@@ -1645,9 +1710,11 @@ export class Editor {
   setTool(t: Tool) {
     if (t !== 'lasso') this.dropFloating();
     if (t !== 'shape' || this.settings.shape !== 'points') this.finishPoints();
+    if (t !== 'lasso') this.ptSel = null;
     this.settings.tool = t;
     this.saveSettings();
     this.refreshTools();
+    this.updateLassoBar();
     this.requestRender();
   }
 
@@ -1801,10 +1868,11 @@ export class Editor {
       }, m === 'color' ? 'Colour fill' : 'Gradient fill')));
     const box = h('div', { class: 'pen-menu' },
       h('div', { class: 'pm-title' }, 'Fill'), seg, gradRow,
+      toggle('Fill as a Shape you can change later', f.asShape, (v) => { f.asShape = v; this.saveSettings(); }),
       slider('Tolerance', f.tolerance, 0, 128, 1, (v) => { f.tolerance = v; this.saveSettings(); }, (v) => String(v)),
       slider('Grow under lines', f.grow, 0, 6, 1, (v) => { f.grow = v; this.saveSettings(); }, (v) => v + ' px'),
       slider('Close gaps', f.gap, 0, 40, 1, (v) => { f.gap = v; this.saveSettings(); }, (v) => v ? 'up to ' + v + ' px' : 'Off'),
-      h('p', { class: 'pm-note' }, 'Tap an area to fill it on the selected Drawing. For a gradient, press and drag from where the colour starts to where the end colour is.'));
+      h('p', { class: 'pm-note' }, 'Tap an area to fill it on the selected Drawing. As a Shape, the fill goes behind the lines and can be recoloured, reshaped or given a Pattern; off paints it right into the Drawing. For a gradient, press and drag from where the colour starts to where the end colour is.'));
     popover(anchor, box, 'below');
   }
 
@@ -1845,9 +1913,10 @@ export class Editor {
     const s = this.settings.eraser;
     const box = h('div', { class: 'pen-menu' },
       h('div', { class: 'pm-title' }, 'Eraser'),
+      seg([['hard', 'Hard'], ['soft', 'Soft'], ['pressure', 'Pressure']], this.settings.eraserKind, (v) => { this.settings.eraserKind = v as Settings['eraserKind']; this.saveSettings(); }),
       slider('Size', s.size, 1, 300, 1, (v) => { s.size = v; this.saveSettings(); }, (v) => v + ' px'),
       slider('Strength', Math.round(s.opacity * 100), 1, 100, 1, (v) => { s.opacity = v / 100; this.saveSettings(); }, (v) => v + '%'),
-      h('p', { class: 'pm-note' }, 'Erases the selected Drawing.'),
+      h('p', { class: 'pm-note' }, 'Erases the selected object. On Text, Images, Shapes, fills and Effects it only hides parts, so they stay editable: see “Erased parts” in their settings.'),
     );
     popover(anchor, box, 'right');
   }
@@ -1942,6 +2011,9 @@ export class Editor {
     const k = e.key.toLowerCase();
     if ((e.ctrlKey || e.metaKey) && k === 'z') { e.preventDefault(); e.shiftKey ? this.redo() : this.undo(); return; }
     if ((e.ctrlKey || e.metaKey) && k === 'y') { e.preventDefault(); this.redo(); return; }
+    if ((e.ctrlKey || e.metaKey) && (k === 'c' || k === 'x') && this.floating) { e.preventDefault(); this.copySelection(k === 'x'); return; }
+    if ((e.ctrlKey || e.metaKey) && k === 'v' && clipboard) { e.preventDefault(); this.pasteSelection(); return; }
+    if ((k === 'delete' || k === 'backspace') && (this.floating || this.ptSel)) { e.preventDefault(); this.deleteFloating(); return; }
     if ((e.ctrlKey || e.metaKey) && k === 'd' && this.floating) { e.preventDefault(); this.duplicateFloating(); return; }
     if (e.ctrlKey || e.metaKey || e.altKey) return;
     if (k === ' ') { this.spaceDown = true; this.stage.style.cursor = 'grab'; e.preventDefault(); }
@@ -2007,6 +2079,7 @@ export class Editor {
     const d = this.toDoc(p.x, p.y);
     // symmetry and perspective handles can be dragged with any tool
     const hd = this.handleAt(p.x, p.y);
+    if (hd?.kind === 'xf') { this.xformStart(e.pointerId, XF[hd.index], d); return; }
     if (hd) { this.handleDrag = { pointerId: e.pointerId, ...hd, before: ['pt', 'g0', 'g1', 'hc'].includes(hd.kind) ? cloneObj(this.root) : undefined }; return; }
     // pen buttons: eraser end / eraser button = erase, barrel button = colour picker
     let tool = this.settings.tool;
@@ -2062,16 +2135,22 @@ export class Editor {
     return false;
   }
 
-  private newStroke(o: Obj, erase: boolean) {
-    const layer = this.layerFor(o);
+  /** `mask`: the eraser works on an object that isn't a Drawing, so it draws into the object's erase mask. */
+  private newStroke(o: Obj, erase: boolean, mask = false) {
+    const id = mask ? eraseId(o.id) : o.id;
+    let layer = this.layers.get(id)!;
+    if (!layer) { layer = new TileLayer(); this.layers.set(id, layer); }
     const before = new Map<string, TileCanvas | null>();
-    let def = erase ? ERASER : this.brush();
+    let def = erase ? { ...ERASER, ...ERASERS[this.settings.eraserKind] } : this.brush();
+    if (mask) def = { ...def, mode: 'paint' };
     const tint = this.settings.tints[def.id];
     if (!def.custom && tint) def = { ...def, tint: tint.on, tintAmount: tint.amount };
+    // Even line thickness: every line of this Drawing is exactly as thick as the pen says
+    if (o.props?.even && !erase) def = { ...def, sizePressure: 0, sizeJitter: 0 };
     const stroke = new Stroke(
       def,
       erase ? { ...this.settings.eraser } : { ...this.penSettings(def) },
-      this.settings.color,
+      mask ? '#000000' : this.settings.color,
       {
         layer, beforeTouch: (key, existed) => { if (!before.has(key)) before.set(key, existed ? snapshotBefore(layer.tiles.get(key)!) : null); },
         sample: def.mode === 'shade' || def.mode === 'light' ? this.belowSampler(o) : undefined,
@@ -2114,11 +2193,14 @@ export class Editor {
   }
 
   private startStroke(e: PointerEvent, erase: boolean, d: DOMPoint, shape = false): boolean {
-    const o = this.paintTarget(erase ? 'erase on' : 'draw on');
+    const mask = erase && ERASABLE.includes(this.selected.type);
+    const o = mask ? this.selected : this.paintTarget(erase ? 'erase on' : 'draw on');
     if (!o) return false;
-    const { stroke, before } = this.newStroke(o, erase);
+    if (mask && this.lockedBy(o)) { toast(`“${this.lockedBy(o)!.name}” is locked`); return false; }
+    if (mask && this.isHidden(o)) { toast('This object is hidden: show it to erase on it'); return false; }
+    const { stroke, before } = this.newStroke(o, erase, mask);
     if (shape) stroke.settings.smoothing = 0;
-    this.stroke = { objId: o.id, stroke, pointerId: e.pointerId, before };
+    this.stroke = { objId: mask ? eraseId(o.id) : o.id, stroke, pointerId: e.pointerId, before };
     if (!shape) stroke.add(d.x - o.x, d.y - o.y, this.pressure(e));
     this.requestRender(this.areaOf(o, stroke.takeDirty()));
     return true;
@@ -2134,6 +2216,7 @@ export class Editor {
     }
     const d = this.toDoc(p.x, p.y);
     if (this.handleDrag && e.pointerId === this.handleDrag.pointerId) { this.dragHandle(d); return; }
+    if (this.xform && e.pointerId === this.xform.pointerId) { this.xformMove(d, e.shiftKey); return; }
     if (this.moveDrag && e.pointerId === this.moveDrag.pointerId) {
       const dx = Math.round(d.x - this.moveDrag.start.x), dy = Math.round(d.y - this.moveDrag.start.y);
       if (Math.abs(dx) + Math.abs(dy) > 2) this.moveDrag.moved = true;
@@ -2154,15 +2237,8 @@ export class Editor {
       this.requestRender();
       return;
     }
-    if (this.floating?.drag && e.pointerId === this.floating.drag.pointerId) {
-      const fd = this.floating.drag;
-      this.floating.dx = Math.round(fd.dx0 + d.x - fd.sx);
-      this.floating.dy = Math.round(fd.dy0 + d.y - fd.sy);
-      this.requestRender();
-      return;
-    }
     if (this.stroke && e.pointerId === this.stroke.pointerId) {
-      const o = findObj(this.root, this.stroke.objId)!;
+      const o = findObj(this.root, this.stroke.objId.split('~')[0])!;
       if (this.shapeDraft) {
         this.stroke.stroke.replay(this.shapePath(this.shapeDraft.start, d, o));
         this.requestRender(this.areaOf(o, this.stroke.stroke.area));
@@ -2186,6 +2262,7 @@ export class Editor {
       if (hd.before) this.pushTreeStep(hd.before, hd.kind === 'pt' ? 'Move point' : 'Move handle');
       return;
     }
+    if (this.xform && e.pointerId === this.xform.pointerId) { this.xformEnd(cancel); return; }
     if (this.moveDrag && e.pointerId === this.moveDrag.pointerId) { this.endMove(); return; }
     if (this.fillDrag && e.pointerId === this.fillDrag.pointerId) {
       const fd = this.fillDrag; this.fillDrag = null;
@@ -2195,7 +2272,6 @@ export class Editor {
     }
     if (this.lassoPath && e.pointerId === this.lassoPath.pointerId) { this.lassoUp(); return; }
     if (this.outlineDraft && e.pointerId === this.outlineDraft.pointerId) { this.outlineUp(cancel); return; }
-    if (this.floating?.drag && e.pointerId === this.floating.drag.pointerId) { this.floating.drag = null; return; }
     if (this.stroke && e.pointerId === this.stroke.pointerId) this.endStroke(cancel);
   }
 
@@ -2204,7 +2280,8 @@ export class Editor {
     this.stroke = null;
     const wasShape = !!this.shapeDraft;
     this.shapeDraft = null;
-    const o = findObj(this.root, st.objId);
+    const mask = st.objId.endsWith('~e');
+    const o = findObj(this.root, st.objId.split('~')[0]);
     const layer = this.layers.get(st.objId)!;
     if (cancel || !o) {
       for (const [k, t] of st.before) { if (t) layer.tiles.set(k, tileFromSnapshot(t)); else layer.tiles.delete(k); }
@@ -2213,17 +2290,17 @@ export class Editor {
     }
     st.stroke.finish();
     let straightened = false;
-    if (!wasShape && !st.stroke.erase && this.settings.straighten.on) {
+    if (!wasShape && !mask && !st.stroke.erase && this.settings.straighten.on) {
       const sv = this.settings.straighten;
       straightened = st.stroke.straighten({
         snapAngle: sv.snapAngle, leaveCurves: sv.leaveCurves, curveLimit: 0.08, taper: sv.taper,
         snapTo: this.settings.perspective.mode ? (a, b) => this.snapToVanishing(a, b, o) : undefined,
       });
     }
-    if (!wasShape && !straightened && this.settings.clean.on) st.stroke.clean(this.settings.clean.amount, this.settings.clean.keepCorners);
-    this.clipToShapes(o, st.stroke);
+    if (!wasShape && !mask && !st.stroke.erase && !straightened && this.settings.clean.on) st.stroke.clean(this.settings.clean.amount, this.settings.clean.keepCorners);
+    if (!mask) this.clipToShapes(o, st.stroke);
     st.stroke.commit();
-    this.pushTileStep(st.objId, st.before, wasShape ? 'Shape' : st.stroke.erase ? 'Erase' : 'Stroke', this.areaOf(o, st.stroke.area));
+    this.pushTileStep(st.objId, st.before, wasShape ? 'Shape' : st.stroke.erase || mask ? 'Erase' : 'Stroke', this.areaOf(o, st.stroke.area));
   }
 
   /** Records changed tiles of a Drawing (snapshot `before` vs now) as one undo step. */
@@ -2269,8 +2346,9 @@ export class Editor {
     const out: { kind: HandleKind; index: number; x: number; y: number }[] = [];
     // handles of the selected object: control points, gradient ends, hatching centre
     const so = this.selected, sp = so.props ?? {};
-    if (!this.lockedBy(so) && !this.exportView) {
-      if (PATH_TYPES.includes(so.type)) (sp.points ?? []).forEach((q: { x: number; y: number }, i: number) => out.push({ kind: 'pt', index: i, x: q.x + so.x, y: q.y + so.y }));
+    if (!this.exportView) out.push(...this.xformHandles());
+    if (!this.lockedBy(so) && !this.exportView && !(this.settings.tool === 'move' && out.length)) {
+      if (PATH_TYPES.includes(so.type)) { let i = 0; for (const l of outlineLoops(sp)) for (const q of l) out.push({ kind: 'pt', index: i++, x: q.x + so.x, y: q.y + so.y }); }
       if (so.type === 'gradient') {
         out.push({ kind: 'g0', index: 0, x: (sp.x0 ?? 0) + so.x, y: (sp.y0 ?? 0) + so.y });
         out.push({ kind: 'g1', index: 0, x: (sp.x1 ?? 0) + so.x, y: (sp.y1 ?? 0) + so.y });
@@ -2309,7 +2387,7 @@ export class Editor {
     if (hd.kind === 'pt' || hd.kind === 'g0' || hd.kind === 'g1' || hd.kind === 'hc') {
       const p = so.props ?? (so.props = {});
       const x = Math.round(d.x - so.x), y = Math.round(d.y - so.y);
-      if (hd.kind === 'pt' && p.points?.[hd.index]) p.points[hd.index] = { x, y };
+      if (hd.kind === 'pt') { let k = hd.index; for (const l of outlineLoops(p)) { if (k < l.length) { l[k] = { x, y }; break; } k -= l.length; } }
       else if (hd.kind === 'g0') { p.x0 = x; p.y0 = y; }
       else if (hd.kind === 'g1') { p.x1 = x; p.y1 = y; }
       else { p.cx = x; p.cy = y; }
@@ -2426,6 +2504,13 @@ export class Editor {
 
   // ---------- fill ----------
   private fillAt(start: DOMPoint, end: DOMPoint) {
+    // with one of a Drawing's own areas selected, fill on that Drawing
+    if (this.selected.type !== 'drawing') {
+      let c: Obj | null = this.selected;
+      while (c && !(c.type === 'shape' && c.props?.area)) c = findParent(this.root, c.id);
+      const d = c && findParent(this.root, c.id);
+      if (d?.type === 'drawing') { this.selectedId = d.id; this.renderPanel(); }
+    }
     const o = this.paintTarget('fill');
     if (!o) return;
     const env = this.envNoStroke();
@@ -2437,12 +2522,21 @@ export class Editor {
       { ...env, exporting: false, clipToCanvas: false, stroke: null });
     const img = ctx.getImageData(0, 0, w, hh);
     const f = this.settings.fill;
-    const m = floodMask(img, Math.floor(start.x - wr.x), Math.floor(start.y - wr.y), f.tolerance, f.grow, f.gap);
+    if (f.asShape && this.recolorArea(o, start, end)) return;
+    const m = floodMask(img, Math.floor(start.x - wr.x), Math.floor(start.y - wr.y), f.tolerance, f.asShape ? f.grow + 1 : f.grow, f.gap);
     if (!m) { toast('Tap inside the working area to fill'); return; }
     const dragged = Math.hypot(end.x - start.x, end.y - start.y) * this.viewScale() > 12;
     const paint: FillPaint = f.mode === 'gradient'
       ? { kind: 'gradient', color: this.settings.color, color2: f.color2, from: dragged ? start : { x: start.x, y: start.y - 1 }, to: dragged ? end : { x: start.x, y: start.y + 200 } }
       : { kind: 'color', color: this.settings.color };
+    if (f.asShape) {
+      const out = toOutline(traceMask((x, y) => !!m.mask[y * m.w + x], m.x0, m.y0, m.x1, m.y1), 0.8, wr.x - o.x, wr.y - o.y);
+      if (!out) { toast('That area is too small'); return; }
+      const a = this.areaShape(o, out);
+      a.children.push(this.areaFill(start, end));
+      this.change('Fill', () => { o.children.unshift(a); if (o.children.length > 6) o.collapsed = true; });
+      return;
+    }
     const layer = this.layerFor(o);
     const before = new Map<string, TileCanvas | null>();
     paintMask(layer, m, wr.x, wr.y, o.x, o.y, paint, (key, existed) => {
@@ -2451,16 +2545,202 @@ export class Editor {
     this.pushTileStep(o.id, before, 'Fill');
   }
 
+  /** A Shape inside a Drawing that covers one of its areas, behind the lines. */
+  private areaShape(d: Obj, out: { points: { x: number; y: number }[]; more: { x: number; y: number }[][] }): Obj {
+    const names = new Set(d.children.map((c) => c.name));
+    let i = 1;
+    while (names.has('Area ' + i)) i++;
+    return makeObj('shape', 'Area ' + i, { x: d.x, y: d.y, props: { points: out.points, ...(out.more.length ? { more: out.more } : {}), smooth: 0, area: true } });
+  }
+
+  /** The Color or Gradient a fill puts in its Shape. */
+  private areaFill(start: { x: number; y: number }, end: { x: number; y: number }): Obj {
+    const f = this.settings.fill, far = Math.hypot(end.x - start.x, end.y - start.y) * this.viewScale() > 12, r = Math.round;
+    if (f.mode === 'color') return makeObj('color', this.nextName('Color'), { color: this.settings.color });
+    return makeObj('gradient', this.nextName('Gradient'), { props: { kind: 'linear', c0: this.settings.color, c1: f.color2, x0: r(start.x), y0: r(start.y), x1: r(far ? end.x : start.x), y1: r(far ? end.y : start.y + 200), range: 1, strength: 1 } });
+  }
+
+  /** Filling an area that already has its Shape changes that Shape's fill instead of stacking another one. */
+  private recolorArea(d: Obj, start: { x: number; y: number }, end: { x: number; y: number }): boolean {
+    const probe = new OffscreenCanvas(1, 1).getContext('2d')!;
+    const a = d.children.filter((c) => c.type === 'shape' && c.props?.area && c.visible && !c.locked)
+      .find((c) => probe.isPointInPath(outlinePath(c.props!), start.x - c.x, start.y - c.y));
+    if (!a) return false;
+    this.change('Fill', () => {
+      const i = a.children.findIndex((c) => c.type === 'color' || c.type === 'gradient'), n = this.areaFill(start, end);
+      if (i < 0) a.children.unshift(n); else a.children[i] = { ...n, name: a.children[i].type === n.type ? a.children[i].name : n.name };
+    });
+    return true;
+  }
+
+  /** Make shapes: every area the Drawing's lines enclose becomes a Shape inside the Drawing, behind its lines. */
+  private async makeShapes(o: Obj) {
+    const layer = this.layers.get(o.id), b = layer && layerBounds(layer);
+    if (!layer || !b) { toast('Draw some lines first'); return; }
+    const opt = { gap: this.settings.fill.gap, minSize: 60, edge: false, one: false, fill: 'none' };
+    // only the lines themselves count, not what is inside or under the Drawing
+    const input = () => {
+      const q = opt.edge ? { x0: -o.x, y0: -o.y, x1: this.meta.width - o.x, y1: this.meta.height - o.y } : { x0: b.x0 - 3, y0: b.y0 - 3, x1: b.x1 + 3, y1: b.y1 + 3 };
+      const c = layerPicture(layer, q), d = c.getContext('2d')!.getImageData(0, 0, c.width, c.height).data;
+      const ink = new Uint8Array(c.width * c.height);
+      for (let i = 0; i < ink.length; i++) ink[i] = d[i * 4 + 3];
+      return { q, c, ink };
+    };
+    const tone = (i: number) => rgbToHex(...hsl((i * 137.5) % 360, 0.55, 0.76));
+    const view = h('canvas', { class: 'ms-view' }) as HTMLCanvasElement, note = h('p', { class: 'pm-note' });
+    let found: { a: FoundArea; out: NonNullable<ReturnType<typeof toOutline>> }[] = [], timer = 0;
+    const run = () => {
+      const { q, c, ink } = input();
+      found = findAreas(ink, c.width, c.height, opt).slice(0, 300)
+        .map((a) => ({ a: { ...a, at: { x: a.at.x + q.x0, y: a.at.y + q.y0 } }, out: toOutline(a.loops, 0.8, q.x0, q.y0)! })).filter((x) => x.out);
+      const s = Math.min(1, 560 / c.width, 300 / c.height) * 2;
+      view.width = Math.max(1, c.width * s); view.height = Math.max(1, c.height * s);
+      view.style.width = view.width / 2 + 'px';
+      const g = view.getContext('2d')!;
+      g.fillStyle = '#fff'; g.fillRect(0, 0, view.width, view.height);
+      g.setTransform(s, 0, 0, s, -q.x0 * s, -q.y0 * s);
+      found.forEach(({ out }, i) => { g.fillStyle = opt.one ? tone(0) : tone(i); g.fill(outlinePath({ ...out, smooth: 0 })); });
+      g.drawImage(c, q.x0, q.y0);
+      note.textContent = found.length ? `${found.length} area${found.length === 1 ? '' : 's'} found.` : 'No closed areas found. Try closing bigger gaps.';
+    };
+    const later = () => { clearTimeout(timer); timer = window.setTimeout(run, 120); };
+    const body = h('div', { class: 'ms-body' }, view, note,
+      slider('Close gaps', opt.gap, 0, 60, 1, (v) => { opt.gap = v; later(); }, (v) => v ? 'up to ' + v + ' px' : 'Off'),
+      slider('Skip areas smaller than', opt.minSize, 0, 2000, 10, (v) => { opt.minSize = v; later(); }, (v) => v + ' px'),
+      toggle('The canvas edge closes areas too', opt.edge, (v) => { opt.edge = v; later(); }),
+      h('div', { class: 'param-line' }, h('span', {}, 'Make'), seg([['many', 'A Shape for each'], ['one', 'One Shape']], 'many', (v) => { opt.one = v === 'one'; later(); })),
+      h('div', { class: 'param-line' }, h('span', {}, 'Fill them with'), seg([['none', 'Nothing'], ['color', 'My colour'], ['mixed', 'Different colours']], 'none', (v) => { opt.fill = v; })),
+      h('p', { class: 'pm-note' }, 'Each Shape goes inside this Drawing, behind the lines. Add a Color, Gradient, Pattern… inside a Shape to fill it, or tap it with the Fill tool. Making shapes again after changing the lines updates the ones you have and keeps what is in them.'));
+    setTimeout(run, 30);
+    if (await dialog({ title: `Make shapes from “${o.name}”`, body, buttons: [{ label: 'Cancel', value: '' }, { label: 'Make shapes', value: 'ok', primary: true }] }) !== 'ok') return;
+    clearTimeout(timer); run();
+    if (!found.length) { toast('No closed areas found'); return; }
+    const probe = new OffscreenCanvas(1, 1).getContext('2d')!;
+    let fresh = 0, kept = 0;
+    this.change('Make shapes', () => {
+      const old = o.children.filter((c) => c.type === 'shape' && c.props?.area), used = new Set<Obj>();
+      const list = opt.one ? [{ at: found[0].a.at, out: { points: found[0].out.points, more: found.flatMap((x, i) => i ? [x.out.points, ...x.out.more] : x.out.more) } }] : found.map((x) => ({ at: x.a.at, out: x.out }));
+      const add: Obj[] = [];
+      list.forEach(({ at, out }, i) => {
+        const was = old.find((c) => !used.has(c) && !c.locked && probe.isPointInPath(outlinePath(c.props!), at.x + o.x - c.x, at.y + o.y - c.y));
+        if (was) {
+          const m = (q: { x: number; y: number }) => ({ x: q.x + o.x - was.x, y: q.y + o.y - was.y });
+          used.add(was); kept++;
+          was.props = { ...was.props, points: out.points.map(m), more: out.more.map((l) => l.map(m)) };
+          return;
+        }
+        const a = this.areaShape(o, out);
+        a.name = 'Area ' + (o.children.filter((c) => /^Area \d+$/.test(c.name)).length + ++fresh);
+        if (opt.fill !== 'none') a.children.push(makeObj('color', 'Color', { color: opt.fill === 'color' ? this.settings.color : tone(i) }));
+        add.push(a);
+      });
+      o.children.unshift(...add);
+      o.collapsed = false;
+    });
+    toast([fresh && `${fresh} Shape${fresh === 1 ? '' : 's'} made`, kept && `${kept} updated`].filter(Boolean).join(', ') + ' inside “' + o.name + '”');
+  }
+
+  /** Extract lines: a Drawing with black lines along the picture's edges, inside the Image. */
+  private async extractImageLines(o: Obj) {
+    const p = o.props ?? {}, img = getImage(p.src as string);
+    if (!img) { toast('The picture is still loading'); return; }
+    const w = Math.max(1, Math.round(p.w)), hh = Math.max(1, Math.round(p.h)), s = Math.min(1, 2400 / Math.max(w, hh));
+    const src = new OffscreenCanvas(Math.max(3, Math.round(w * s)), Math.max(3, Math.round(hh * s)));
+    src.getContext('2d')!.drawImage(img, 0, 0, src.width, src.height);
+    const opt = { ...LINE_DEFAULTS };
+    const view = h('canvas', { class: 'ms-view', width: src.width, height: src.height }) as HTMLCanvasElement;
+    view.style.width = Math.min(560, 300 * src.width / src.height) + 'px';
+    let out: OffscreenCanvas | null = null, timer = 0, over = false;
+    const run = () => {
+      out = extractLines(src, { ...opt, thickness: opt.thickness * s, smoothing: opt.smoothing * s });
+      const g = view.getContext('2d')!;
+      g.globalAlpha = 1; g.fillStyle = '#fff'; g.fillRect(0, 0, view.width, view.height);
+      if (over) { g.globalAlpha = 0.45; g.drawImage(src, 0, 0); g.globalAlpha = 1; }
+      g.drawImage(out, 0, 0);
+    };
+    const later = () => { clearTimeout(timer); timer = window.setTimeout(run, 120); };
+    const sw = h('button', { class: 'param-color', style: { background: opt.color } });
+    sw.addEventListener('click', () => popover(sw, colorMenu(opt.color, (c) => { opt.color = c; sw.style.background = c; later(); }, () => {}), 'below'));
+    const body = h('div', { class: 'ms-body' }, view,
+      slider('Detail', Math.round(opt.detail * 100), 0, 100, 1, (v) => { opt.detail = v / 100; later(); }, (v) => v + '%'),
+      slider('Line thickness', opt.thickness, 1, 12, 0.5, (v) => { opt.thickness = v; later(); }, (v) => v + ' px'),
+      slider('Smoothing', opt.smoothing, 0, 8, 0.2, (v) => { opt.smoothing = v; later(); }, (v) => v.toFixed(1) + ' px'),
+      slider('Ignore specks shorter than', opt.speck, 0, 200, 2, (v) => { opt.speck = v; later(); }, (v) => v + ' px'),
+      h('div', { class: 'param-line' }, h('span', {}, 'Line colour'), sw),
+      toggle('Show the picture behind', over, (v) => { over = v; run(); }));
+    setTimeout(run, 30);
+    if (await dialog({ title: 'Extract lines', body, buttons: [{ label: 'Cancel', value: '' }, { label: 'Make lines', value: 'ok', primary: true }] }) !== 'ok') return;
+    clearTimeout(timer); run();
+    const m = new DOMMatrix().translate(o.x, o.y).multiply(objMatrix(o) ?? new DOMMatrix()).scale(w / src.width, hh / src.height);
+    const d = makeObj('drawing', this.nextName('Lines'), { ignoreParentHide: true }), l = new TileLayer();
+    drawInto(l, out!, m);
+    this.layers.set(d.id, l);
+    for (const [k, t] of [...l.tiles]) if (tileIsEmpty(t)) l.tiles.delete(k); else this.dirtyTiles.add(d.id + '|' + k);
+    this.change('Extract lines', () => { const x = findObj(this.root, o.id)!; x.children.push(d); x.collapsed = false; this.selectedId = d.id; });
+    this.scheduleThumb(d.id);
+    toast('Lines made. Hide the Image to see only the lines.');
+  }
+
+  /** The next object in the list, if this one can be merged with it. */
+  private mergeTarget(o: Obj): Obj | null {
+    if (!['drawing', 'shape', 'cutout', 'line', 'group', 'text'].includes(o.type)) return null;
+    const p = findParent(this.root, o.id), n = p?.children[p.children.indexOf(o) + 1];
+    return n?.type === o.type ? n : null;
+  }
+
+  /** Merges the object after `o` into it. Their children are kept. */
+  private mergeNext(o: Obj) {
+    const b = this.mergeTarget(o);
+    if (!b) return;
+    for (const x of [o, b]) if (this.lockedBy(x)) { toast(`“${this.lockedBy(x)!.name}” is locked`); return; }
+    const n = this.history.size, dx = b.x - o.x, dy = b.y - o.y;
+    if (o.type === 'drawing') {
+      const la = this.layerFor(o), lb = this.layerFor(b), neu = new TileLayer(), same = o.opacity === b.opacity;
+      for (const [l, x, y, a] of [[la, 0, 0, same ? 1 : o.opacity], [lb, dx, dy, same ? 1 : b.opacity]] as [TileLayer, number, number, number][]) {
+        const q = layerBounds(l);
+        if (q) drawInto(neu, layerPicture(l, q), new DOMMatrix().translate(q.x0 + x, q.y0 + y), undefined, a);
+      }
+      const put = (l: TileLayer) => { this.layers.set(o.id, l); for (const k of [...la.tiles.keys(), ...neu.tiles.keys()]) this.dirtyTiles.add(o.id + '|' + k); this.markDirty(); this.scheduleThumb(o.id); this.requestRender(); };
+      put(neu);
+      this.history.push({ label: 'Merge', undo: () => put(la), redo: () => put(neu) });
+    }
+    this.change('Merge', () => {
+      const p = o.props ?? {}, q = b.props ?? {};
+      const mv = (l: { x: number; y: number }[]) => l.map((v) => ({ x: v.x + dx, y: v.y + dy }));
+      if (o.type === 'shape' || o.type === 'cutout') {
+        // both outlines run the same way round, so where they overlap they add up instead of cancelling
+        const area = (l: { x: number; y: number }[]) => l.reduce((s, v, i) => { const w = l[(i + 1) % l.length]; return s + v.x * w.y - w.x * v.y; }, 0);
+        const way = (ls: { x: number; y: number }[][]) => area(ls[0] ?? []) < 0 ? ls.map((l) => l.slice().reverse()) : ls;
+        const all = [...way(outlineLoops(p)), ...way(outlineLoops(q).map(mv))];
+        o.props = { ...p, points: all[0], more: all.slice(1) };
+      } else if (o.type === 'line') {
+        // joined at the nearest ends
+        const A = p.points as { x: number; y: number }[], B = mv(q.points), d = (u: { x: number; y: number }, v: { x: number; y: number }) => Math.hypot(u.x - v.x, u.y - v.y);
+        const a0 = A[0], a1 = A[A.length - 1], b0 = B[0], b1 = B[B.length - 1];
+        const opts: [number, () => { x: number; y: number }[]][] = [[d(a1, b0), () => [...A, ...B]], [d(a1, b1), () => [...A, ...B.reverse()]], [d(a0, b1), () => [...B, ...A]], [d(a0, b0), () => [...B.reverse(), ...A]]];
+        o.props = { ...p, points: opts.sort((x, y) => x[0] - y[0])[0][1]() };
+      } else if (o.type === 'text') o.props = { ...p, text: `${p.text}\n${q.text}` };
+      if (o.type === 'drawing' && o.opacity !== b.opacity) o.opacity = 1;
+      o.children.push(...b.children);
+      const par = findParent(this.root, b.id)!;
+      par.children.splice(par.children.indexOf(b), 1);
+    });
+    this.history.merge(this.history.size - n, 'Merge');
+    toast(`“${b.name}” is now part of “${o.name}”`);
+  }
+
   // ---------- lasso ----------
   private lassoDown(e: PointerEvent, d: DOMPoint) {
-    const fl = this.floating;
-    if (fl) {
-      const o = findObj(this.root, fl.objId);
-      const lx = d.x - (o?.x ?? 0) - fl.dx, ly = d.y - (o?.y ?? 0) - fl.dy;
-      if (pointInPoly(lx, ly, fl.poly)) { fl.drag = { pointerId: e.pointerId, sx: d.x, sy: d.y, dx0: fl.dx, dy0: fl.dy }; return; }
+    if (this.floating || this.ptSel) {
+      const b = this.xformBox();
+      if (b && d.x >= b.x0 && d.x <= b.x1 && d.y >= b.y0 && d.y <= b.y1) { this.xformStart(e.pointerId, 'move', d); return; }
       this.dropFloating();
+      this.ptSel = null;
     }
-    if (!this.paintTarget('select from')) return;
+    if (PATH_TYPES.includes(this.selected.type)) {
+      if (this.lockedBy(this.selected)) { toast(`“${this.lockedBy(this.selected)!.name}” is locked`); return; }
+    } else if (!this.paintTarget('select from')) return;
+    this.updateLassoBar();
     this.lassoPath = { pointerId: e.pointerId, pts: [{ x: d.x, y: d.y }] };
   }
 
@@ -2469,7 +2749,18 @@ export class Editor {
     this.lassoPath = null;
     this.requestRender();
     const o = this.selected;
-    if (lp.pts.length < 3 || o.type !== 'drawing') return;
+    if (lp.pts.length < 3) return;
+    if (PATH_TYPES.includes(o.type)) {
+      const sel = new Set<number>();
+      let i = 0;
+      for (const l of outlineLoops(o.props ?? {})) for (const q of l) { if (pointInPoly(q.x + o.x, q.y + o.y, lp.pts)) sel.add(i); i++; }
+      if (!sel.size) { toast('No control points in there'); return; }
+      this.ptSel = sel;
+      this.updateLassoBar();
+      toast(`${sel.size} point${sel.size === 1 ? '' : 's'} selected · drag inside the box to move them`);
+      return;
+    }
+    if (o.type !== 'drawing') return;
     const poly = lp.pts.map((q) => ({ x: q.x - o.x, y: q.y - o.y }));
     const xs = poly.map((q) => q.x), ys = poly.map((q) => q.y);
     const bx = Math.floor(Math.min(...xs)), by = Math.floor(Math.min(...ys));
@@ -2489,9 +2780,9 @@ export class Editor {
       ctx.beginPath(); poly.forEach((q, i) => (i ? ctx.lineTo(q.x, q.y) : ctx.moveTo(q.x, q.y))); ctx.closePath(); ctx.fill();
       ctx.globalCompositeOperation = 'source-over';
     });
-    this.floating = { objId: o.id, canvas, x: bx, y: by, dx: 0, dy: 0, poly, before, drag: null };
+    this.floating = { objId: o.id, canvas, x: bx, y: by, t: new DOMMatrix(), poly, before };
     this.updateLassoBar();
-    toast('Drag the selection to move it · tap outside to drop it');
+    toast('Drag inside to move, handles to resize or turn · tap outside to drop it');
     this.requestRender();
   }
 
@@ -2503,19 +2794,14 @@ export class Editor {
     this.updateLassoBar();
     const layer = this.layers.get(fl.objId);
     if (!layer) return;
-    const x = fl.x + fl.dx, y = fl.y + fl.dy, w = fl.canvas.width, hh = fl.canvas.height;
-    const existing = new Set(layer.tiles.keys());
-    layer.forRect(x, y, x + w, y + hh, true, (ctx, _tx, _ty, key) => {
-      if (!fl.before.has(key)) fl.before.set(key, existing.has(key) ? snapshotBefore(layer.tiles.get(key)!) : null);
-      ctx.drawImage(fl.canvas, x, y);
-    });
-    if (fl.dx === 0 && fl.dy === 0 && !fl.dup) {
+    if (fl.t.isIdentity && !fl.dup) {
       // nothing moved: put the original tiles back exactly, no undo step
       for (const [k, t] of fl.before) { if (t) layer.tiles.set(k, tileFromSnapshot(t)); else layer.tiles.delete(k); }
       this.requestRender();
       return;
     }
-    this.pushTileStep(fl.objId, fl.before, fl.dup ? 'Lasso duplicate' : 'Lasso move');
+    this.stampFloating(fl, layer);
+    this.pushTileStep(fl.objId, fl.before, fl.label ?? (fl.dup ? 'Lasso duplicate' : 'Lasso move'));
     this.updateLassoBar();
   }
 
@@ -2525,30 +2811,326 @@ export class Editor {
     if (!fl) return;
     const layer = this.layers.get(fl.objId);
     if (!layer) return;
-    const x = fl.x + fl.dx, y = fl.y + fl.dy, w = fl.canvas.width, hh = fl.canvas.height;
-    const existing = new Set(layer.tiles.keys());
-    layer.forRect(x, y, x + w, y + hh, true, (ctx, _tx, _ty, key) => {
-      if (!fl.before.has(key)) fl.before.set(key, existing.has(key) ? snapshotBefore(layer.tiles.get(key)!) : null);
-      ctx.drawImage(fl.canvas, x, y);
-    });
+    this.stampFloating(fl, layer);
     fl.dup = true;
     const off = Math.round(24 / this.viewScale());
-    fl.dx += off; fl.dy += off;
+    fl.t = new DOMMatrix().translate(off, off).multiply(fl.t);
     toast('Copy made in the same Drawing · drag the selection to place it');
     this.requestRender();
   }
 
-  /** Lasso: removes the selected pixels. */
-  private deleteFloating() {
+  /** Puts the lifted pixels down where they are now. */
+  private stampFloating(fl: NonNullable<Editor['floating']>, layer: TileLayer) {
+    const had = new Set(layer.tiles.keys());
+    drawInto(layer, fl.canvas, fl.t.translate(fl.x, fl.y), (key) => {
+      if (!fl.before.has(key)) fl.before.set(key, had.has(key) ? snapshotBefore(layer.tiles.get(key)!) : null);
+    });
+  }
+
+  /** Puts a lifted selection back as if it was never made. */
+  private cancelFloating() {
     const fl = this.floating;
     if (!fl) return;
     this.floating = null;
-    this.pushTileStep(fl.objId, fl.before, 'Delete selection');
+    const layer = this.layers.get(fl.objId);
+    if (layer) for (const [k, t] of fl.before) { if (t) layer.tiles.set(k, tileFromSnapshot(t)); else layer.tiles.delete(k); }
+    this.updateLassoBar();
+    this.requestRender();
+  }
+
+  /** The selection as it looks now (resized, turned), and where it is in the document. */
+  private floatingPicture(fl: NonNullable<Editor['floating']>) {
+    const o = findObj(this.root, fl.objId)!, l = new TileLayer();
+    drawInto(l, fl.canvas, fl.t.translate(fl.x, fl.y));
+    const b = layerBounds(l);
+    return b ? { canvas: layerPicture(l, b), x: b.x0 + o.x, y: b.y0 + o.y } : null;
+  }
+
+  private copySelection(cut = false) {
+    const fl = this.floating;
+    if (!fl) { toast('Draw around something with the lasso first'); return; }
+    clipboard = this.floatingPicture(fl);
+    if (cut) this.deleteFloating('Cut');
+    else toast('Copied · paste with Ctrl+V or the Paste button');
     this.updateLassoBar();
   }
 
+  /** Pastes copied pixels into the selected Drawing, ready to be placed. */
+  private pasteSelection() {
+    if (!clipboard) { toast('Nothing copied yet'); return; }
+    this.dropFloating();
+    const o = this.paintTarget('paste into');
+    if (!o) return;
+    const { canvas, x, y } = clipboard, w = canvas.width, hh = canvas.height;
+    const px = x - o.x, py = y - o.y;
+    if (this.settings.tool !== 'lasso') this.setTool('lasso');
+    this.floating = { objId: o.id, canvas, x: px, y: py, t: new DOMMatrix(), before: new Map(), dup: true, label: 'Paste',
+      poly: [{ x: px, y: py }, { x: px + w, y: py }, { x: px + w, y: py + hh }, { x: px, y: py + hh }] };
+    this.updateLassoBar();
+    this.requestRender();
+  }
+
+  /** Turns the selection into a new Drawing right after this one. */
+  private selectionToObject() {
+    const fl = this.floating;
+    if (!fl) return;
+    const src = findObj(this.root, fl.objId)!, pic = this.floatingPicture(fl);
+    if (!pic) return;
+    const n = this.history.size;
+    this.deleteFloating('New object');
+    const o = makeObj('drawing', this.nextName('Drawing'), { x: src.x, y: src.y, opacity: src.opacity, blend: src.blend });
+    this.addDrawingWith(o, pic, 'New object', () => { const p = findParent(this.root, src.id)!; p.children.splice(p.children.findIndex((c) => c.id === src.id) + 1, 0, o); });
+    this.history.merge(this.history.size - n, 'Selection to new object');
+    toast(`Now its own object: “${o.name}”`);
+  }
+
+  /** Adds a Drawing that already holds a picture (document coordinates). */
+  private addDrawingWith(o: Obj, pic: { canvas: OffscreenCanvas; x: number; y: number }, label: string, place: () => void) {
+    const l = new TileLayer();
+    drawInto(l, pic.canvas, new DOMMatrix().translate(pic.x - o.x, pic.y - o.y));
+    this.layers.set(o.id, l);
+    for (const k of l.tiles.keys()) this.dirtyTiles.add(o.id + '|' + k);
+    this.change(label, () => { place(); this.selectedId = o.id; });
+    this.scheduleThumb(o.id);
+  }
+
+  // ---------- move, resize, stretch, mirror and turn ----------
+  /** Control points picked with the lasso on the selected Shape, Cutout or Line. */
+  private ptSel: Set<number> | null = null;
+  private xform: {
+    pointerId: number; kind: string; target: 'obj' | 'lasso' | 'points'; box: Area; start: { x: number; y: number };
+    m: DOMMatrix; ids: Set<string>; t0?: DOMMatrix; before?: Obj; pts0?: { x: number; y: number }[][];
+  } | null = null;
+  private boundsMemo: { key: string; box: Area | null } | null = null;
+
+  /** The box the transform handles sit on: the lasso selection, the picked points or the selected object. */
+  private xformBox(): Area | null {
+    if (this.exportView || this.playing) return null;
+    const fl = this.floating;
+    if (fl) {
+      const o = findObj(this.root, fl.objId), m = new DOMMatrix().translate(o?.x ?? 0, o?.y ?? 0).multiply(fl.t);
+      return boxOf(fl.poly.map((q) => new DOMPoint(q.x, q.y).matrixTransform(m)));
+    }
+    const o = this.selected;
+    if (this.settings.tool === 'lasso' && this.ptSel && PATH_TYPES.includes(o.type)) {
+      const all = outlineLoops(o.props ?? {}).flat().filter((_, i) => this.ptSel!.has(i));
+      if (!all.length) return null;
+      const b = boxOf(all), pad = 14 / this.viewScale();
+      return { x0: b.x0 + o.x - pad, y0: b.y0 + o.y - pad, x1: b.x1 + o.x + pad, y1: b.y1 + o.y + pad };
+    }
+    if (this.settings.tool !== 'move' || this.lockedBy(o) || ['canvas', 'color', 'effect', 'camera', 'video', 'sound', 'transition'].includes(o.type)) return null;
+    if (this.xform?.target === 'obj') {
+      const { box: b, m } = this.xform;
+      return boxOf([[b.x0, b.y0], [b.x1, b.y0], [b.x0, b.y1], [b.x1, b.y1]].map(([x, y]) => new DOMPoint(x, y).matrixTransform(m)));
+    }
+    const key = this.treeVersion + '|' + o.id + '|' + this.cur + (this.moveDrag ? `|${o.x},${o.y}` : '');
+    if (this.boundsMemo?.key === key) return this.boundsMemo.box;
+    let b: Area | null = null;
+    const add = (q: Area | null) => { if (q) b = b ? { x0: Math.min(b.x0, q.x0), y0: Math.min(b.y0, q.y0), x1: Math.max(b.x1, q.x1), y1: Math.max(b.y1, q.y1) } : { ...q }; };
+    walk(o, (c) => {
+      if (c.type === 'drawing') { const l = this.layers.get(c.id), q = l && layerBounds(l); if (q) add({ x0: q.x0 + c.x, y0: q.y0 + c.y, x1: q.x1 + c.x, y1: q.y1 + c.y }); } else add(this.ownBounds(c));
+    });
+    // fills have no size of their own: the canvas stands in for it
+    if (!b && FILL_TYPES.includes(o.type)) b = { x0: 0, y0: 0, x1: this.meta.width, y1: this.meta.height };
+    this.boundsMemo = { key, box: b };
+    return b;
+  }
+
+  private xformHandles(): { kind: HandleKind; index: number; x: number; y: number }[] {
+    const b = this.xformBox();
+    if (!b || (this.ptSel?.size === 1 && !this.floating && this.settings.tool === 'lasso')) return [];
+    const mx = (b.x0 + b.x1) / 2, my = (b.y0 + b.y1) / 2, up = 34 / this.viewScale();
+    const at: Record<string, [number, number]> = { tl: [b.x0, b.y0], tr: [b.x1, b.y0], br: [b.x1, b.y1], bl: [b.x0, b.y1], t: [mx, b.y0], r: [b.x1, my], b: [mx, b.y1], l: [b.x0, my], rot: [mx, b.y0 - up] };
+    const small = (b.x1 - b.x0) * this.viewScale() < 50 || (b.y1 - b.y0) * this.viewScale() < 50;
+    return XF.map((k, index) => ({ kind: 'xf' as HandleKind, index, x: at[k][0], y: at[k][1] })).filter((q) => !small || q.index < 4 || XF[q.index] === 'rot');
+  }
+
+  private xformStart(pointerId: number, kind: string, d: { x: number; y: number }) {
+    const box = this.xformBox();
+    if (!box) return;
+    const o = this.selected, ids = new Set<string>();
+    walk(o, (c) => ids.add(c.id));
+    const target = this.floating ? 'lasso' : this.settings.tool === 'lasso' && this.ptSel ? 'points' : 'obj';
+    this.xform = {
+      pointerId, kind, target, box, start: { x: d.x, y: d.y }, m: new DOMMatrix(), ids, t0: this.floating?.t,
+      before: target === 'points' ? cloneObj(this.root) : undefined, pts0: target === 'points' ? structuredClone(outlineLoops(o.props ?? {})) : undefined,
+    };
+  }
+
+  private xformMove(d: { x: number; y: number }, free = false) {
+    const x = this.xform!, b = x.box, cx = (b.x0 + b.x1) / 2, cy = (b.y0 + b.y1) / 2;
+    const about = (ax: number, ay: number, m: DOMMatrix) => new DOMMatrix().translate(ax, ay).multiply(m).translate(-ax, -ay);
+    const lim = (k: number) => Math.abs(k) < 0.02 ? 0.02 * (Math.sign(k) || 1) : k;
+    const w = b.x1 - b.x0 || 1, hh = b.y1 - b.y0 || 1;
+    const dx = d.x - x.start.x, dy = d.y - x.start.y;
+    if (x.kind === 'move') x.m = new DOMMatrix().translate(Math.round(dx), Math.round(dy));
+    else if (x.kind === 'rot') {
+      let a = (Math.atan2(d.y - cy, d.x - cx) - Math.atan2(x.start.y - cy, x.start.x - cx)) * 180 / Math.PI;
+      const near = Math.round(a / 15) * 15;
+      if (Math.abs(a - near) < 2.5) a = near;
+      x.m = about(cx, cy, new DOMMatrix().rotate(a));
+      this.zoomNote(`${Math.round(((a + 540) % 360) - 180)}°`);
+    } else {
+      const left = x.kind.includes('l'), top = x.kind === 't' || x.kind[0] === 't';
+      const ax = left ? b.x1 : b.x0, ay = top ? b.y1 : b.y0;
+      const kx = lim(1 + (left ? -dx : dx) / w), ky = lim(1 + (top ? -dy : dy) / hh);
+      if (x.kind.length === 2) {
+        // corners keep the proportions (Shift: free)
+        const k = lim(((left ? -dx : dx) * w + (top ? -dy : dy) * hh) / (w * w + hh * hh) + 1);
+        x.m = about(ax, ay, free ? new DOMMatrix().scale(kx, ky) : new DOMMatrix().scale(k, k));
+        this.zoomNote(free ? `${Math.round(kx * 100)}% × ${Math.round(ky * 100)}%` : `${Math.round(k * 100)}%`);
+      } else {
+        const hor = x.kind === 'l' || x.kind === 'r';
+        x.m = about(ax, ay, new DOMMatrix().scale(hor ? kx : 1, hor ? 1 : ky));
+        this.zoomNote(`${Math.round((hor ? kx : ky) * 100)}%`);
+      }
+    }
+    this.xformShow();
+    this.requestRender();
+  }
+
+  /** Applies the drag so far to the lasso selection or the picked points (objects are shown through the renderer). */
+  private xformShow() {
+    const x = this.xform!;
+    if (x.target === 'lasso' && this.floating) {
+      const o = findObj(this.root, this.floating.objId)!;
+      this.floating.t = new DOMMatrix().translate(-o.x, -o.y).multiply(x.m).translate(o.x, o.y).multiply(x.t0!);
+    } else if (x.target === 'points') {
+      const o = this.selected, r = (v: number) => Math.round(v * 10) / 10;
+      let i = 0;
+      const loops = x.pts0!.map((l) => l.map((q) => {
+        if (!this.ptSel?.has(i++)) return { ...q };
+        const n = new DOMPoint(q.x + o.x, q.y + o.y).matrixTransform(x.m);
+        return { x: r(n.x - o.x), y: r(n.y - o.y) };
+      }));
+      o.props!.points = loops[0];
+      if (loops.length > 1) o.props!.more = loops.slice(1);
+    }
+  }
+
+  private noteTimer = 0;
+  private zoomNote(t: string) { this.xfNote.textContent = t; this.xfNote.classList.add('show'); clearTimeout(this.noteTimer); this.noteTimer = window.setTimeout(() => this.xfNote.classList.remove('show'), 900); }
+
+  private xformEnd(cancel: boolean) {
+    const x = this.xform!;
+    if (cancel) { x.m = new DOMMatrix(); this.xformShow(); }
+    this.xform = null;
+    if (!x.m.isIdentity) {
+      if (x.target === 'obj') this.transformSelected(x.m, x.kind === 'rot' ? 'Rotate' : 'Resize');
+      else if (x.target === 'points') this.pushTreeStep(x.before!, 'Move points');
+    }
+    this.requestRender();
+  }
+
+  /** Mirror and quarter-turn buttons: work on the lasso selection, picked points or the selected object. */
+  private xformBy(m: DOMMatrix, label: string) {
+    const b = this.xformBox();
+    if (!b) { toast('Nothing to change here'); return; }
+    const cx = (b.x0 + b.x1) / 2, cy = (b.y0 + b.y1) / 2;
+    this.xformStart(-1, 'button', { x: 0, y: 0 });
+    const x = this.xform!;
+    x.m = new DOMMatrix().translate(cx, cy).multiply(m).translate(-cx, -cy);
+    this.xformShow();
+    this.xform = null;
+    if (x.target === 'obj') this.transformSelected(x.m, label);
+    else if (x.target === 'points') this.pushTreeStep(x.before!, label);
+    this.requestRender();
+  }
+
+  /** Puts a transform (document coordinates) into the selected object and everything inside it. One undo step. */
+  private transformSelected(T: DOMMatrix, label: string) {
+    const before = cloneObj(this.root), sel = this.selectedId, n = this.history.size;
+    const k = Math.sqrt(Math.abs(T.a * T.d - T.b * T.c)), r = (v: number) => Math.round(v * 1000) / 1000;
+    const swaps: { id: string; old: TileLayer; neu: TileLayer }[] = [];
+    walk(this.selected, (o) => {
+      if (['canvas', 'camera', 'video', 'sound', 'transition'].includes(o.type)) return;
+      const P = new DOMMatrix().translate(o.x, o.y), own = P.inverse().multiply(T).multiply(P), p = o.props;
+      const at = (q: { x: number; y: number }) => { const v = new DOMPoint(q.x, q.y).matrixTransform(own); return { x: Math.round(v.x * 10) / 10, y: Math.round(v.y * 10) / 10 }; };
+      const ox = o.x, oy = o.y;
+      if (o.type === 'drawing') {
+        const old = this.layers.get(o.id);
+        if (old?.tiles.size) swaps.push({ id: o.id, old, neu: transformLayer(old, own) });
+      } else if (PATH_TYPES.includes(o.type) && p) {
+        p.points = (p.points ?? []).map(at);
+        if (p.more) p.more = p.more.map((l: { x: number; y: number }[]) => l.map(at));
+        if (o.type === 'line') p.thickness = r((p.thickness ?? 0) * k);
+      } else if (o.type === 'gradient' && p) {
+        const a = at({ x: p.x0, y: p.y0 }), b = at({ x: p.x1, y: p.y1 });
+        p.x0 = a.x; p.y0 = a.y; p.x1 = b.x; p.y1 = b.y;
+      } else if (o.type === 'hatching' && p && (p.mode === 'shape' || p.mode === 'line')) {
+        p.spacing = r((p.spacing ?? 16) * k); p.thickness = r((p.thickness ?? 2) * k);
+      } else if (p && ['text', 'image', 'pattern', 'noise', 'hatching', 'fractal'].includes(o.type)) {
+        const par = findParent(this.root, o.id);
+        if (o.type === 'text' && par?.type === 'line') p.size = r((p.size ?? 64) * k);
+        else {
+          const N = T.multiply(P).multiply(objMatrix(o) ?? new DOMMatrix());
+          o.x = r(N.e); o.y = r(N.f);
+          const sx = Math.hypot(N.a, N.b) || 1e-3, rot = Math.atan2(N.b, N.a), c = Math.cos(rot), s2 = Math.sin(rot);
+          const sy = c * N.d - s2 * N.c || 1e-3, sh = c * N.c + s2 * N.d;
+          p.rot = r(rot * 180 / Math.PI); p.sx = r(sx); p.sy = r(sy); p.sk = r(sh / sy);
+        }
+      }
+      const er = this.layers.get(eraseId(o.id));
+      if (er?.tiles.size) swaps.push({ id: eraseId(o.id), old: er, neu: transformLayer(er, new DOMMatrix().translate(ox - o.x, oy - o.y).multiply(own)) });
+    });
+    this.commitTree(label, before, sel);
+    if (swaps.length) {
+      const put = (w: 'old' | 'neu') => {
+        for (const q of swaps) {
+          this.layers.set(q.id, q[w]);
+          for (const key of [...q.old.tiles.keys(), ...q.neu.tiles.keys()]) this.dirtyTiles.add(q.id + '|' + key);
+          this.scheduleThumb(q.id);
+        }
+        this.markDirty();
+        this.requestRender();
+      };
+      put('neu');
+      this.history.push({ label, undo: () => put('old'), redo: () => put('neu') });
+      this.history.merge(this.history.size - n, label);
+    }
+  }
+
+  /** Lasso: removes the selected pixels. */
+  private deleteFloating(label = 'Delete selection') {
+    const fl = this.floating;
+    if (!fl) { this.deletePoints(); return; }
+    this.floating = null;
+    this.pushTileStep(fl.objId, fl.before, label);
+    this.updateLassoBar();
+  }
+
+  /** Removes the control points picked with the lasso. */
+  private deletePoints() {
+    const o = this.selected, sel = this.ptSel;
+    if (!sel || !PATH_TYPES.includes(o.type)) return;
+    const min = o.type === 'line' ? 2 : 3;
+    let i = 0;
+    const loops = outlineLoops(o.props ?? {}).map((l) => l.filter(() => !sel.has(i++))).filter((l) => l.length >= min);
+    if (!loops.length) { toast(`Needs at least ${min} points`); return; }
+    this.ptSel = null;
+    this.change('Delete points', () => { o.props!.points = loops[0]; if (loops.length > 1) o.props!.more = loops.slice(1); else delete o.props!.more; });
+    this.updateLassoBar();
+  }
+
+  /** The bar under the picture: what can be done with the selection or the selected object right now. */
   private updateLassoBar() {
-    this.lassoBar?.classList.toggle('show', !!this.floating);
+    if (!this.lassoBar) return;
+    const fl = !!this.floating, lasso = this.settings.tool === 'lasso', pts = lasso && !!this.ptSel && !fl;
+    const obj = this.settings.tool === 'move' && !!this.xformBox();
+    const b = (label: string, ic: string, fn: () => void, title = label, cls = '') => h('button', { class: 'btn small ' + cls, title, onclick: fn }, h('span', { class: 'ic', html: ic }), label);
+    const items: HTMLElement[] = [];
+    if (fl || pts || obj) items.push(
+      b('Mirror', icons.mirrorH, () => this.xformBy(new DOMMatrix().scale(-1, 1), 'Mirror'), 'Mirror left to right'),
+      b('Flip', icons.mirrorV, () => this.xformBy(new DOMMatrix().scale(1, -1), 'Mirror'), 'Mirror top to bottom'),
+      b('90°', icons.rotate, () => this.xformBy(new DOMMatrix().rotate(90), 'Rotate'), 'Turn a quarter to the right'));
+    if (fl) items.push(
+      b('Copy', icons.duplicate, () => this.copySelection()), b('Cut', icons.cut, () => this.copySelection(true)),
+      b('Duplicate', icons.duplicate, () => this.duplicateFloating()), b('New object', icons.plus, () => this.selectionToObject(), 'Move the selection into its own Drawing'));
+    if (fl || pts) items.push(b('Delete', icons.trash, () => this.deleteFloating()));
+    if (lasso && !fl && !pts && clipboard && this.selected.type === 'drawing') items.push(b('Paste', icons.duplicate, () => this.pasteSelection()));
+    if (fl || pts) items.push(b('Done', icons.check, () => { this.dropFloating(); this.ptSel = null; this.updateLassoBar(); this.requestRender(); }, 'Done', 'primary'));
+    this.lassoBar.replaceChildren(...items);
+    this.lassoBar.classList.toggle('show', items.length > 0);
   }
 
   private pickColor(x: number, y: number) {
@@ -2607,8 +3189,8 @@ export class Editor {
       if (o.type !== 'drawing') {
         const b = this.ownBounds(o);
         if (!b || x < b.x0 || y < b.y0 || x > b.x1 || y > b.y1) continue;
-        if (o.type === 'shape' || o.type === 'cutout') { if (probe.isPointInPath(pointsPath(o.props!.points, o.props!.smooth ?? 0.5, true), x - o.x, y - o.y)) return o; continue; }
-        if (o.type === 'line') { probe.lineWidth = Math.max(12, o.props!.thickness || 0); if (probe.isPointInStroke(pointsPath(o.props!.points, o.props!.smooth ?? 0.5, false), x - o.x, y - o.y)) return o; continue; }
+        if (o.type === 'shape' || o.type === 'cutout') { if (probe.isPointInPath(outlinePath(o.props!), x - o.x, y - o.y)) return o; continue; }
+        if (o.type === 'line') { probe.lineWidth = Math.max(12, o.props!.thickness || 0); if (probe.isPointInStroke(outlinePath(o.props!, false), x - o.x, y - o.y)) return o; continue; }
         return o;
       }
       const l = this.layers.get(o.id);
@@ -2626,7 +3208,7 @@ export class Editor {
   // One finger: nothing (palm rest). Two fingers: pan, pinch-zoom, rotate.
   // Two-finger tap: undo. Three-finger tap: redo.
   private touchDown(e: PointerEvent) {
-    if (this.stroke || this.moveDrag) return; // pen is active: ignore the palm
+    if (this.stroke || this.moveDrag || this.xform) return; // pen is active: ignore the palm
     this.capture(e.pointerId);
     const p = this.local(e);
     this.touches.set(e.pointerId, { id: e.pointerId, x: p.x, y: p.y, sx: p.x, sy: p.y });
@@ -2694,11 +3276,21 @@ export class Editor {
 
   // ---------- undo ----------
   undo(fromGesture = false) {
+    if (this.stroke || this.xform || this.moveDrag) return;
+    if (this.pointsDraft) {
+      // takes back the last point
+      this.pointsDraft.pts.pop();
+      if (this.pointsDraft.pts.length) this.redrawPoints(); else { this.pointsDraft = null; this.requestRender(); }
+      return;
+    }
+    if (this.floating) { this.cancelFloating(); toast('Undo: Selection'); return; }
     const l = this.history.undo();
     if (l) toast('Undo: ' + l); else if (fromGesture) toast('Nothing to undo');
   }
 
   redo(fromGesture = false) {
+    if (this.stroke || this.xform || this.moveDrag || this.pointsDraft) return;
+    this.dropFloating();
     const l = this.history.redo();
     if (l) toast('Redo: ' + l); else if (fromGesture) toast('Nothing to redo');
   }
@@ -2723,6 +3315,8 @@ export class Editor {
     addRows(this.root, 0, false);
     this.panelList.replaceChildren(...rows);
     this.renderParams();
+    if (this.ptSel && !PATH_TYPES.includes(this.selected.type)) this.ptSel = null;
+    this.updateLassoBar();
   }
 
   private row(o: Obj, depth: number, selected: boolean, hiddenByParent: boolean): HTMLElement {
@@ -2759,6 +3353,7 @@ export class Editor {
         if (this.selectedId === o.id) { this.renameObj(o); return; }
         this.dropFloating();
         this.finishPoints();
+        this.ptSel = null;
         this.selectedId = o.id;
         if (this.objectViewId && o.type !== 'canvas') { this.setObjectView(o.id); return; }
         this.renderPanel(); this.requestRender();
@@ -2787,11 +3382,20 @@ export class Editor {
     const p = o.props ?? {};
     if (PATH_TYPES.includes(o.type) && p.points?.length) {
       const pad = o.type === 'line' ? (p.thickness || 0) / 2 + 2 : 2;
-      const xs = p.points.map((q: { x: number }) => q.x), ys = p.points.map((q: { y: number }) => q.y);
+      const xs: number[] = [], ys: number[] = [];
+      for (const l of outlineLoops(p)) for (const q of l) { xs.push(q.x); ys.push(q.y); }
       return { x0: Math.min(...xs) - pad + o.x, y0: Math.min(...ys) - pad + o.y, x1: Math.max(...xs) + pad + o.x, y1: Math.max(...ys) + pad + o.y };
     }
-    if (o.type === 'text' && p.text) { const b = textBounds(p); return { x0: b.x + o.x, y0: b.y + o.y, x1: b.x + b.w + o.x, y1: b.y + b.h + o.y }; }
-    if (o.type === 'image' && p.src) return { x0: o.x, y0: o.y, x1: o.x + (p.w || 0), y1: o.y + (p.h || 0) };
+    const turned = (b: { x: number; y: number; w: number; h: number }) => {
+      const m = new DOMMatrix().translate(o.x, o.y).multiply(objMatrix(o) ?? new DOMMatrix());
+      return boxOf([[b.x, b.y], [b.x + b.w, b.y], [b.x, b.y + b.h], [b.x + b.w, b.y + b.h]].map(([x, y]) => new DOMPoint(x, y).matrixTransform(m)));
+    };
+    if (o.type === 'text' && p.text) {
+      const par = findParent(this.root, o.id);
+      if (par?.type === 'line' && par.props?.points?.length > 1) { const b = this.ownBounds(par)!, z = p.size || 64; return { x0: b.x0 - z, y0: b.y0 - z, x1: b.x1 + z, y1: b.y1 + z }; }
+      return turned(textBounds(p));
+    }
+    if (o.type === 'image' && p.src) return turned({ x: 0, y: 0, w: p.w || 0, h: p.h || 0 });
     if (o.type === 'video' && p.w) return { x0: o.x, y0: o.y, x1: o.x + p.w, y1: o.y + p.w * (p.vh || 1) / (p.vw || 1) };
     return null;
   }
@@ -2833,7 +3437,7 @@ export class Editor {
         g.save();
         g.setTransform(1, 0, 0, 1, -tx * TILE + r.x - o.x, -ty * TILE + r.y - o.y);
         g.globalCompositeOperation = r.type === 'shape' ? 'destination-in' : 'destination-out';
-        g.fill(pointsPath(r.props!.points, r.props!.smooth ?? 0.5, true));
+        g.fill(outlinePath(r.props!));
         g.restore();
       }
     }
@@ -3160,6 +3764,11 @@ export class Editor {
     const srcs: Obj[] = [], dsts: Obj[] = [];
     walk(s, (o) => srcs.push(o)); walk(copy, (o) => dsts.push(o));
     srcs.forEach((o, i) => {
+      const er = this.layers.get(eraseId(o.id));
+      if (er?.tiles.size) {
+        this.layers.set(eraseId(dsts[i].id), er.clone());
+        for (const k of er.tiles.keys()) this.dirtyTiles.add(eraseId(dsts[i].id) + '|' + k);
+      }
       if (o.type === 'drawing') {
         const l = this.layers.get(o.id);
         this.layers.set(dsts[i].id, l ? l.clone() : new TileLayer());
@@ -3295,6 +3904,8 @@ export class Editor {
       lockLine,
     );
     if (this.anim) this.animParams(o, box);
+    const mt = this.mergeTarget(o);
+    if (mt) box.append(h('button', { class: 'btn small full', title: 'Joins it with the next object in the list', onclick: () => this.mergeNext(o) }, `Merge with “${mt.name}”`));
     const par = findParent(this.root, o.id);
     if (par && par.type !== 'canvas' && par.type !== 'scene' && par.type !== 'default') {
       box.append(h('button', { class: 'btn small full', title: `Removes “${par.name}” only; what was inside it moves up one level`, onclick: () => this.removeParent() }, `Remove parent (“${par.name}”)`));
@@ -3461,6 +4072,16 @@ export class Editor {
 
   /** The settings that belong to one object type (props), each change one undo step. */
   private typeParams(o: Obj, box: HTMLElement) {
+    if (o.type === 'drawing') {
+      box.append(
+        h('button', { class: 'btn small full primary', title: 'Turns the areas your lines enclose into Shapes you can fill', onclick: () => void this.makeShapes(o) }, 'Make shapes from the lines…'),
+        toggle('Even line thickness', !!o.props?.even, (v) => this.change('Even line thickness', () => { o.props = { ...(o.props ?? {}), even: v }; })));
+    }
+    if (ERASABLE.includes(o.type) && this.layers.get(eraseId(o.id))?.tiles.size) {
+      box.append(h('div', { class: 'param-line' }, h('span', {}, 'Erased parts'), h('span', { class: 'btn-pair' },
+        h('button', { class: 'btn small', title: 'Show only what was erased', onclick: () => this.change('Invert erased parts', () => { o.props = { ...(o.props ?? {}), eraseInvert: !o.props?.eraseInvert }; }) }, 'Invert'),
+        h('button', { class: 'btn small', title: 'Bring everything back', onclick: () => this.clearErased(o) }, 'Clear'))));
+    }
     if (!o.props) return;
     const P = o.props;
     const set = (label: string, key: string, v: any, v0: any) => {
@@ -3538,9 +4159,10 @@ export class Editor {
         break;
       }
       case 'shape': case 'cutout': case 'line': {
-        if (o.type === 'line') { num('Thickness', 'thickness', 8, 1, 200); col('Colour', 'color', '#1d1d1f'); }
+        if (o.type === 'shape' && findParent(this.root, o.id)?.type === 'drawing') chk('Fill behind the Drawing’s lines', 'area');
+        if (o.type === 'line') { num('Thickness', 'thickness', 8, 0, 200, 1, (v) => v ? v + ' px' : 'Invisible'); col('Colour', 'color', '#1d1d1f'); }
         num('Smoothness', 'smooth', 0.8, 0, 1, 0.05, pct);
-        box.append(h('div', { class: 'param-line' }, h('span', {}, 'Points'), h('span', { class: 'pv' }, String((P.points ?? []).length))));
+        box.append(h('div', { class: 'param-line' }, h('span', {}, 'Points'), h('span', { class: 'pv' }, String(outlineLoops(P).flat().length))));
         btn(this.outlineFor === o.id ? 'Drawing the outline… (draw with the pen)' : 'Redraw outline', () => {
           this.outlineFor = o.id;
           if (!['pen', 'shape'].includes(this.settings.tool)) this.setTool('pen');
@@ -3580,6 +4202,10 @@ export class Editor {
         col('Colour', 'color', '#1d1d1f');
         sel('Align', 'align', 'left', [['left', 'Left'], ['center', 'Centre'], ['right', 'Right']]);
         chk('Bold', 'bold'); chk('Italic', 'italic');
+        if (findParent(this.root, o.id)?.type === 'line') {
+          num('Start along the Line', 'along', 0, 0, 1, 0.01, pct);
+          num('Height above the Line', 'lift', 4, -200, 200, 1, (v) => v + ' px');
+        } else box.append(h('p', { class: 'pm-note' }, 'Put a Text inside a Line and it follows the Line. A Line with thickness 0 is invisible.'));
         break;
       }
       case 'image':
@@ -3601,7 +4227,7 @@ export class Editor {
         }
         num('Width', 'w', 100, 4, Math.max(4000, P.w ?? 0), 1, (v) => v + ' px');
         num('Height', 'h', 100, 4, Math.max(4000, P.h ?? 0), 1, (v) => v + ' px');
-        box.append(h('p', { class: 'pm-note' }, 'Extract lines comes later.'));
+        btn('Extract lines…', () => void this.extractImageLines(o));
         break;
       case 'gradient':
         sel('Kind', 'kind', 'linear', [['linear', 'Straight'], ['radial', 'Round']]);
@@ -3629,14 +4255,15 @@ export class Editor {
         if (P.look === 'dotted') { num('Dot spacing', 'spacing', 14, 4, 200, 1, (v) => v + ' px'); num('Dot size', 'dotSize', 0.9, 0.1, 1.5, 0.05, pct); chk('Scattered', 'scattered'); }
         break;
       case 'hatching':
-        sel('Mode', 'mode', 'simple', [['simple', 'Lines'], ['double', 'Cross-hatch'], ['dots', 'Dots'], ['concentric', 'Circles'], ['shape', 'Follow the shape']]);
+        sel('Mode', 'mode', 'simple', [['simple', 'Lines'], ['double', 'Cross-hatch'], ['dots', 'Dots'], ['concentric', 'Circles'], ['line', 'Follow the line'], ['shape', 'Follow the shape']]);
+        if (P.mode === 'line') box.append(h('p', { class: 'pm-note' }, findParent(this.root, o.id)?.type === 'line' ? 'Strokes run along the Line and bend with it, out to the Line’s own parent.' : 'Put this Hatching inside a Line to follow it. Until then it draws lines.'));
         if (P.mode === 'shape') {
           const par = findParent(this.root, o.id);
           box.append(h('p', { class: 'pm-note' }, par && (par.type === 'shape' || par.type === 'cutout')
             ? 'Draws bigger and bigger copies of the ' + (par.type === 'shape' ? 'Shape' : 'Cutout') + ' around it, out to its parent.'
             : 'Put this Hatching inside a Shape or Cutout to follow its outline. Until then it draws lines.'));
         }
-        if (P.mode !== 'concentric' && P.mode !== 'shape') num('Angle', 'angle', 45, 0, 180, 1, (v) => v + '°');
+        if (P.mode !== 'concentric' && P.mode !== 'shape' && P.mode !== 'line') num('Angle', 'angle', 45, 0, 180, 1, (v) => v + '°');
         if (P.mode === 'double') num('Second angle', 'angle2', 135, 0, 180, 1, (v) => v + '°');
         if (P.mode === 'concentric') box.append(h('p', { class: 'pm-note' }, 'Drag the centre handle on the canvas.'));
         num('Spacing', 'spacing', 16, 2, 200, 1, (v) => v + ' px');
@@ -3706,10 +4333,35 @@ export class Editor {
             (v) => { const n = th.slice(); n[i] = v / 100; P.thresholds = n; this.requestRender(); }, (v) => v + '%',
             (v, v0) => { const a = th.slice(), b = th.slice(); a[i] = v0 / 100; b[i] = v / 100; P.thresholds = a; this.change('Threshold', () => { P.thresholds = b; }); })));
           sel('Colouring', 'coloring', 'greys', [['greys', 'Greys'], ['palette', 'Palette colours'], ['keep', 'Average of each group']]);
+          num('Remove specks smaller than', 'speck', 0, 0, 80, 1, (v) => v ? v + ' px' : 'Off');
+          if (P.coloring === 'palette') {
+            const pal: string[] = [...(Array.isArray(P.palette) ? P.palette : ['#111111', '#c0392b', '#f1c40f', '#ffffff', '#3498db', '#2ecc71'])];
+            for (let i = 0; i < g; i++) {
+              const sw = h('button', { class: 'param-color', style: { background: pal[i] } });
+              sw.addEventListener('click', () => {
+                const was = P.palette, c0 = pal[i];
+                popover(sw, colorMenu(c0, (c) => { pal[i] = c; sw.style.background = c; P.palette = [...pal]; this.requestRender(); }, () => {}), 'left', () => {
+                  if (pal[i] !== c0) { pushRecent(pal[i]); set('Palette colour', 'palette', [...pal], was); }
+                });
+              });
+              box.append(h('div', { class: 'param-line' }, h('span', {}, i === 0 ? 'Darkest group' : i === g - 1 ? 'Lightest group' : `Group ${i + 1}`), sw));
+            }
+          }
         }
         break;
       }
     }
+  }
+
+  /** Brings back everything the eraser hid on an object. */
+  private clearErased(o: Obj) {
+    const id = eraseId(o.id), layer = this.layers.get(id);
+    if (!layer) return;
+    const before = new Map<string, TileCanvas | null>();
+    for (const [k, t] of layer.tiles) before.set(k, snapshotBefore(t));
+    layer.tiles.clear();
+    this.pushTileStep(id, before, 'Clear erased parts');
+    this.renderPanel();
   }
 
   private refreshRowSwatch(o: Obj) {
@@ -3933,9 +4585,10 @@ export class Editor {
     this.saving = (async () => {
       const live = new Set<string>();
       const fresh: [string, TileCanvas][] = [];
+      const canvasOf = new Map<string, TileCanvas>();
       const frames: FrameRec[] = this.frames.map((f) => {
         const ids = new Set<string>();
-        walk(f.root, (o) => { if (o.type === 'drawing') ids.add(o.id); });
+        walk(f.root, (o) => ids.add(o.type === 'drawing' ? o.id : eraseId(o.id)));
         const tiles: Record<string, Record<string, string>> = {};
         for (const [objId, layer] of f.layers) {
           if (!ids.has(objId) || !layer.tiles.size) continue;
@@ -3943,6 +4596,7 @@ export class Editor {
           for (const [k, t] of layer.tiles) {
             const tid = tileId(t, () => { const n = uid(); fresh.push([n, t]); return n; });
             m[k] = tid;
+            canvasOf.set(tid, t);
             live.add(tid);
           }
           tiles[objId] = m;
@@ -3976,6 +4630,9 @@ export class Editor {
       for (const [tid, t] of fresh) await add(tid, t);
       for (const t of changed) await add(tileId(t, () => uid()), t);
       const stored = await store.tileIds(this.meta.id);
+      // e.g. a deleted frame that came back with Undo after a save had removed its pixels
+      const have = new Set(stored.map((id) => id.slice(id.indexOf('/') + 1)));
+      for (const [tid, t] of canvasOf) if (!have.has(tid)) await add(tid, t);
       const del = stored.filter((id) => !live.has(id.slice(id.indexOf('/') + 1)));
       const thumb = this.frames.length ? renderFrame(this.frames[0].root, { ...this.envNoStroke(), layers: this.frames[0].layers },
         Math.round(360 * Math.min(1, this.meta.width / this.meta.height)), Math.round(360 * Math.min(1, this.meta.height / this.meta.width)))! : null;
@@ -3997,7 +4654,7 @@ export class Editor {
   private async collectGarbage() {
     if (this.paged) return;
     const live = new Set<string>();
-    walk(this.root, (o) => live.add(o.id));
+    walk(this.root, (o) => { live.add(o.id); live.add(eraseId(o.id)); });
     const ids = await store.tileIds(this.meta.id);
     const del = ids.filter((id) => !live.has(id.split('/')[1]));
     if (del.length) await store.saveDoc(this.meta, { id: this.meta.id, root: cloneObj(this.root), workMargin: this.margin }, [], del);

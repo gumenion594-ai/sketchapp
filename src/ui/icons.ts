@@ -28,6 +28,12 @@ export const icons = {
   points: P('<path d="M4 18C7 6 13 20 20 6"/><circle cx="4" cy="18" r="1.8" fill="currentColor"/><circle cx="11" cy="12" r="1.8" fill="currentColor"/><circle cx="20" cy="6" r="1.8" fill="currentColor"/>'),
   radial: P('<circle cx="12" cy="12" r="8.5"/><path d="M12 3.5v17M4.6 7.8l14.8 8.4M4.6 16.2l14.8-8.4" stroke-dasharray="2 2"/>'),
   plus: P('<path d="M12 5v14M5 12h14"/>'),
+  mirrorH: P('<path d="M12 3v18M9 7L3 17h6zM15 7l6 10h-6z"/>'),
+  mirrorV: P('<path d="M3 12h18M7 9L17 3v6zM7 15l10 6v-6z"/>'),
+  rotate: P('<path d="M20 12a8 8 0 1 1-2.6-5.9M20 3v5h-5"/>'),
+  cut: P('<circle cx="6" cy="18" r="3"/><circle cx="18" cy="18" r="3"/><path d="M8 16L18 3M16 16L6 3"/>'),
+  pinned: P('<path d="M9 3h6l-1 6 4 4H6l4-4zM12 13v8"/>'),
+
   trash: P('<path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13"/>'),
   duplicate: P('<rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V5a1 1 0 0 0-1-1H5a1 1 0 0 0-1 1v10a1 1 0 0 0 1 1h3"/>'),
   up: P('<path d="M12 19V5M6 11l6-6 6 6"/>'),

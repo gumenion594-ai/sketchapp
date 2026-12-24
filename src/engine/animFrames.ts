@@ -68,6 +68,7 @@ export async function loadAnimation(id: string, margin = 0.7): Promise<LoadedAni
     const layers = new Map<string, TileLayer>();
     walk(f.root, (o) => { if (o.type === 'drawing') layers.set(o.id, new TileLayer()); });
     for (const [objId, m] of Object.entries(f.tiles ?? {})) {
+      if (objId.endsWith('~e')) layers.set(objId, new TileLayer());
       const layer = layers.get(objId);
       if (!layer) continue;
       for (const [k, tid] of Object.entries(m)) { const t = byTid.get(tid); if (t) { markShared(t); layer.tiles.set(k, t); } }
