@@ -57,3 +57,7 @@ Some brush tips and the pencil paper texture (in `public/brushes/`) come from
 [David Revoy's Krita brush kit](https://github.com/Deevad/deevad-krita-brushpresets),
 licensed under [CC-BY 4.0](https://creativecommons.org/licenses/by/4.0/) — credit:
 David Revoy, www.davidrevoy.com. They were converted to alpha masks for Sketchapp.
+
+## Design document
+
+What the app does, how it is designed and what is built so far: [docs/design.md](docs/design.md).
