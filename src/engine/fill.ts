@@ -6,7 +6,8 @@ import { TileLayer } from './tiles';
 export interface FillPaint {
   kind: 'color' | 'gradient';
   color: string;
-  color2?: string;
+  /** gradient: every colour with its place from 0 to 1 */
+  stops?: [number, string][];
   /** gradient start/end in document coordinates */
   from?: { x: number; y: number };
   to?: { x: number; y: number };
@@ -168,8 +169,7 @@ export function paintMask(
   const docX = ox + m.x0, docY = oy + m.y0;
   if (paint.kind === 'gradient' && paint.from && paint.to) {
     const g = ctx.createLinearGradient(paint.from.x - docX, paint.from.y - docY, paint.to.x - docX, paint.to.y - docY);
-    g.addColorStop(0, paint.color);
-    g.addColorStop(1, paint.color2 || paint.color);
+    for (const [t, c] of paint.stops ?? [[0, paint.color]] as [number, string][]) g.addColorStop(t, c);
     ctx.fillStyle = g;
   } else ctx.fillStyle = paint.color;
   ctx.fillRect(0, 0, bw, bh);

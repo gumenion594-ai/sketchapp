@@ -23,11 +23,12 @@ import { TimeLapse } from './timelapse';
 import { saveFile, pickFiles } from './files';
 import { findAreas, traceMask, toOutline, FoundArea } from '../engine/trace';
 import { extractLines, LINE_DEFAULTS } from '../engine/lines';
+import { gradientEditor } from './gradientEditor';
 import { MATERIALS, applyMaterial } from '../engine/material';
 import { PARTICLES, frameClock } from '../engine/particles';
 import { is3D, get3D, load3D, on3DReady, ready3D, surfaceSize, walkFlat, JOINTS, POSES } from '../engine/bridge3d';
 import type { View3D } from './view3d';
-import { drawLook, getImage, applyEffect, effectReach, outlinePath, outlineLoops, objMatrix, FILL_TYPES, simplifyStroke, textBounds, EFFECTS, PATH_TYPES, setImageLoadedCallback } from '../engine/objects';
+import { drawLook, gradientStops, midColors, getImage, applyEffect, effectReach, outlinePath, outlineLoops, objMatrix, FILL_TYPES, simplifyStroke, textBounds, EFFECTS, PATH_TYPES, setImageLoadedCallback } from '../engine/objects';
 import { splitVideo, setVideoReadyCallback, videoBlobs, setVideoBlob } from '../engine/video';
 import { eraseId, Renderer, RenderEnv, workRect, renderExport, renderExportArea, sampleColor, renderFrame, cameraRect, findCamera, surfacePicture } from '../engine/render';
 import { History } from '../engine/history';
@@ -37,7 +38,7 @@ import { icon, icons, typeIcon } from './icons';
 import { colorMenu, pushRecent, hexToRgb, rgbToHex, hsl } from './colorMenu';
 import { slider, toggle } from './controls';
 
-type HandleKind = 'symCenter' | 'symAngle' | 'vp' | 'pt' | 'g0' | 'g1' | 'hc' | 'xf' | 'sphere';
+type HandleKind = 'symCenter' | 'symAngle' | 'vp' | 'pt' | 'g0' | 'g1' | 'gm' | 'hc' | 'xf' | 'sphere';
 /** Transform handles, by index: corners, sides, turn. */
 const XF = ['tl', 'tr', 'br', 'bl', 't', 'r', 'b', 'l', 'rot'] as const;
 /** Objects with a small picture in the list (Drawings and Colors have their own). */
@@ -64,7 +65,7 @@ interface Settings {
   straighten: { on: boolean; snapAngle: boolean; leaveCurves: boolean; taper: boolean };
   /** Clean curves: amount 0..1. */
   clean: { on: boolean; amount: number; keepCorners: boolean };
-  fill: { mode: 'color' | 'gradient'; color2: string; tolerance: number; grow: number; gap: number; asShape: boolean };
+  fill: { mode: 'color' | 'gradient'; color2: string; /** Colours in the middle, or shades of one colour (see gradientStops). */ grad?: Record<string, any>; tolerance: number; grow: number; gap: number; asShape: boolean };
   eraserKind: 'hard' | 'soft' | 'pressure';
   symmetry: { mode: 'off' | 'line' | 'radial'; angle: number; count: number };
   perspective: { mode: 0 | 1 | 2 | 3 | 'free' | 'sphere' };
@@ -1739,6 +1740,7 @@ export class Editor {
     for (const hd of hds) {
       if (hd.kind === 'pt') { const on = this.ptSel ? this.ptSel.has(hd.index) : hd.index === this.lastPoint; dot(hd.x, hd.y, (on ? 7 : 5.5) * many, on ? '#FFB547' : '#4C8DFF'); }
       else if (hd.kind === 'xf') xfDot(hd);
+      else if (hd.kind === 'gm') dot(hd.x, hd.y, 6, this.selected.props?.['k' + (hd.index + 1)] ?? '#fff');
       else if (hd.kind === 'g0' || hd.kind === 'g1') dot(hd.x, hd.y, 7, hd.kind === 'g0' ? (this.selected.props?.c0 ?? '#4C8DFF') : (this.selected.props?.c1 ?? '#fff'));
       else if (hd.kind === 'hc') dot(hd.x, hd.y, 6, '#4C8DFF');
     }
@@ -1983,13 +1985,15 @@ export class Editor {
     close = popover(anchor, box, 'below');
   }
 
+  private fillMenuShut = 0;
   private fillMenu(anchor: HTMLElement) {
     const f = this.settings.fill;
-    const sw2 = h('button', { class: 'param-color', style: { background: f.color2 } });
-    sw2.addEventListener('click', () => {
-      popover(sw2, colorMenu(f.color2, (c) => { f.color2 = c; sw2.style.background = c; }, () => this.saveSettings()), 'below');
-    });
-    const gradRow = h('div', { class: 'param-line' + (f.mode === 'gradient' ? '' : ' hidden') }, h('span', {}, 'End colour'), sw2);
+    const put = (v: Record<string, any>) => { const { c1, ...rest } = v; if (c1) f.color2 = c1; f.grad = { ...f.grad, ...rest }; this.saveSettings(); };
+    const all = () => ({ ...f.grad, c0: this.settings.color, c1: f.color2 });
+    const gradRow = h('div', { class: f.mode === 'gradient' ? '' : 'hidden' }, h('p', { class: 'pm-note' }, 'It starts with the colour you are drawing with.'), gradientEditor({
+      get: all, live: put, save: (_l, v) => put(v), fixedStart: true, next: () => this.nextStopColor(all()),
+      pick: (sw, color, key, _l, show) => popover(sw, colorMenu(color, (c) => { show(c); put({ [key]: c }); }, () => {}), 'below', () => { this.fillMenuShut = performance.now(); setTimeout(() => { if (!document.querySelector('.popover') && this.settings.tool === 'fill' && !this.fillDrag) this.fillMenu(anchor); }); }),
+    }));
     const seg = h('div', { class: 'seg' },
       ...(['color', 'gradient'] as const).map((m) => h('button', {
         class: 'seg-btn' + (f.mode === m ? ' active' : ''),
@@ -2007,7 +2011,7 @@ export class Editor {
       slider('Grow under lines', f.grow, 0, 6, 1, (v) => { f.grow = v; this.saveSettings(); }, (v) => v + ' px'),
       slider('Close gaps', f.gap, 0, 40, 1, (v) => { f.gap = v; this.saveSettings(); }, (v) => v ? 'up to ' + v + ' px' : 'Off'),
       h('p', { class: 'pm-note' }, 'Tap an area to fill it on the selected Drawing. As a Shape, the fill goes behind the lines and can be recoloured, reshaped or given a Pattern; off paints it right into the Drawing. For a gradient, press and drag from where the colour starts to where the end colour is.'));
-    popover(anchor, box, 'below');
+    popover(anchor, box, 'below', () => { this.fillMenuShut = performance.now(); });
   }
 
   private symmetryMenu(anchor: HTMLElement) {
@@ -2222,12 +2226,14 @@ export class Editor {
     // symmetry and perspective handles can be dragged with any tool
     const hd = this.handleAt(p.x, p.y);
     if (hd?.kind === 'xf') { this.xformStart(e.pointerId, XF[hd.index], d); return; }
-    if (hd) { this.handleDrag = { pointerId: e.pointerId, ...hd, before: ['pt', 'g0', 'g1', 'hc'].includes(hd.kind) ? cloneObj(this.root) : undefined }; return; }
+    if (hd) { this.handleDrag = { pointerId: e.pointerId, ...hd, before: ['pt', 'g0', 'g1', 'gm', 'hc'].includes(hd.kind) ? cloneObj(this.root) : undefined }; return; }
     // pen buttons: eraser end / eraser button = erase, barrel button = colour picker
     let tool = this.settings.tool;
     if (e.pointerType === 'pen' && (e.buttons & 32)) tool = 'eraser';
     else if (e.pointerType === 'pen' && (e.buttons & 2)) tool = 'picker';
 
+    // the tap that closes the Fill menu doesn't fill as well
+    if (tool === 'fill' && performance.now() - this.fillMenuShut < 80) return;
     if (tool === 'picker') { this.pickColor(d.x, d.y); return; }
     const host = this.surfaceOf(this.selected);
     if (host && tool !== 'move') { this.surfaceDown(e, host, tool, d); return; }
@@ -2546,6 +2552,10 @@ export class Editor {
       if (so.type === 'gradient') {
         out.push({ kind: 'g0', index: 0, x: (sp.x0 ?? 0) + so.x, y: (sp.y0 ?? 0) + so.y });
         out.push({ kind: 'g1', index: 0, x: (sp.x1 ?? 0) + so.x, y: (sp.y1 ?? 0) + so.y });
+        if (!sp.mono && sp.x0 !== undefined && sp.x1 !== undefined) midColors(sp).forEach((m, index) => {
+          const r = Math.max(0.02, sp.range ?? 1), t = (1 - r) / 2 + m.at * r;
+          out.push({ kind: 'gm', index, x: sp.x0 + (sp.x1 - sp.x0) * t + so.x, y: sp.y0 + (sp.y1 - sp.y0) * t + so.y });
+        });
       }
       if (so.type === 'hatching' && sp.mode === 'concentric') out.push({ kind: 'hc', index: 0, x: (sp.cx ?? this.meta.width / 2) + so.x, y: (sp.cy ?? this.meta.height / 2) + so.y });
     }
@@ -2579,12 +2589,17 @@ export class Editor {
   private dragHandle(d: DOMPoint) {
     const hd = this.handleDrag!;
     const so = this.selected;
-    if (hd.kind === 'pt' || hd.kind === 'g0' || hd.kind === 'g1' || hd.kind === 'hc') {
+    if (hd.kind === 'pt' || hd.kind === 'g0' || hd.kind === 'g1' || hd.kind === 'gm' || hd.kind === 'hc') {
       const p = so.props ?? (so.props = {});
       const x = Math.round(d.x - so.x), y = Math.round(d.y - so.y);
       if (hd.kind === 'pt') { let k = hd.index; for (const l of outlineLoops(p)) { if (k < l.length) { l[k] = { x, y }; break; } k -= l.length; } }
       else if (hd.kind === 'g0') { p.x0 = x; p.y0 = y; }
       else if (hd.kind === 'g1') { p.x1 = x; p.y1 = y; }
+      else if (hd.kind === 'gm') {
+        // slides along the line between the two ends
+        const vx = p.x1 - p.x0, vy = p.y1 - p.y0, r = Math.max(0.02, p.range ?? 1), t = ((x - p.x0) * vx + (y - p.y0) * vy) / (vx * vx + vy * vy || 1);
+        p['p' + (hd.index + 1)] = Math.round(Math.max(0.01, Math.min(0.99, (t - (1 - r) / 2) / r)) * 100) / 100;
+      }
       else { p.cx = x; p.cy = y; }
       this.lastPoint = hd.kind === 'pt' ? hd.index : this.lastPoint;
       this.requestRender();
@@ -2725,7 +2740,7 @@ export class Editor {
     if (!m) { toast('Tap inside the working area to fill'); return; }
     const dragged = Math.hypot(end.x - start.x, end.y - start.y) * this.viewScale() > 12;
     const paint: FillPaint = f.mode === 'gradient'
-      ? { kind: 'gradient', color: this.settings.color, color2: f.color2, from: dragged ? start : { x: start.x, y: start.y - 1 }, to: dragged ? end : { x: start.x, y: start.y + 200 } }
+      ? { kind: 'gradient', color: this.settings.color, stops: gradientStops({ ...f.grad, c0: this.settings.color, c1: f.color2 }), from: dragged ? start : { x: start.x, y: start.y - 1 }, to: dragged ? end : { x: start.x, y: start.y + 200 } }
       : { kind: 'color', color: this.settings.color };
     if (f.asShape) {
       const out = toOutline(traceMask((x, y) => !!m.mask[y * m.w + x], m.x0, m.y0, m.x1, m.y1), 0.8, wr.x - o.x, wr.y - o.y);
@@ -2795,10 +2810,16 @@ export class Editor {
   }
 
   /** The Color or Gradient a fill puts in its Shape. */
+  /** A colour for a new place in a gradient: the pen colour, or one that isn't in it yet. */
+  private nextStopColor(p: Record<string, any>): string {
+    const used = [p.c0, p.c1, ...midColors(p).map((m) => m.color)].map((c) => String(c).toLowerCase());
+    return [this.settings.color, '#ffd23f', '#ff5d5d', '#3bceac', '#7b5cff', '#ff8a3c', '#2f9bff', '#ffffff', '#1d1d1f'].find((c) => !used.includes(c.toLowerCase()))!;
+  }
+
   private areaFill(start: { x: number; y: number }, end: { x: number; y: number }): Obj {
     const f = this.settings.fill, far = Math.hypot(end.x - start.x, end.y - start.y) * this.viewScale() > 12, r = Math.round;
     if (f.mode === 'color') return makeObj('color', this.nextName('Color'), { color: this.settings.color });
-    return makeObj('gradient', this.nextName('Gradient'), { props: { kind: 'linear', c0: this.settings.color, c1: f.color2, x0: r(start.x), y0: r(start.y), x1: r(far ? end.x : start.x), y1: r(far ? end.y : start.y + 200), range: 1, strength: 1 } });
+    return makeObj('gradient', this.nextName('Gradient'), { props: { ...f.grad, kind: 'linear', c0: this.settings.color, c1: f.color2, x0: r(start.x), y0: r(start.y), x1: r(far ? end.x : start.x), y1: r(far ? end.y : start.y + 200), range: 1, strength: 1 } });
   }
 
   /** Filling an area that already has its Shape changes that Shape's fill instead of stacking another one. */
@@ -4564,10 +4585,22 @@ export class Editor {
         break;
       case 'gradient':
         sel('Kind', 'kind', 'linear', [['linear', 'Straight'], ['radial', 'Round']]);
-        col('Start colour', 'c0', '#4C8DFF'); col('End colour', 'c1', '#FF4D8D');
+        box.append(gradientEditor({
+          get: () => ({ c0: '#4C8DFF', c1: '#FF4D8D', ...P }),
+          live: (v) => { Object.assign(P, v); this.requestRender(); },
+          save: (label, v, was) => { if (was) Object.assign(P, was); this.change(label, () => { Object.assign(P, v); }); },
+          pick: (sw, color, key, label, show) => {
+            const v0 = P[key];
+            popover(sw, colorMenu(color, (c) => { P[key] = c; show(c); this.requestRender(); }, () => {}), 'left', () => {
+              const v = P[key];
+              if (v !== v0) { pushRecent(v); set(label, key, v, v0); }
+            });
+          },
+          next: () => this.nextStopColor(P),
+        }));
         num('Range', 'range', 1, 0.02, 1, 0.01, pct);
         num('Strength', 'strength', 1, 0, 1, 0.01, pct);
-        box.append(h('p', { class: 'pm-note' }, 'Drag the two round handles on the canvas to set direction and length.'));
+        box.append(h('p', { class: 'pm-note' }, 'Drag the round handles on the canvas: the ends set direction and length, the ones between slide each colour.'));
         break;
       case 'pattern':
         btn(P.src ? 'Change image…' : 'Choose image…', async () => {

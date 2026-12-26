@@ -346,19 +346,40 @@ function checkerPattern(ctx: AnyCtx) {
   return checker;
 }
 
+/** Most colours between the first and the last one of a gradient. */
+export const MAX_MIDS = 6;
+/** Colours between the first and the last one. Kept as separate settings (k1, p1, k2…) so each can be a keyframe. */
+export function midColors(p: Record<string, any>): { color: string; at: number }[] {
+  const out: { color: string; at: number }[] = [];
+  for (let i = 1; i <= Math.min(MAX_MIDS, Math.round(p.n ?? 0)); i++) if (p['k' + i]) out.push({ color: p['k' + i], at: Math.max(0, Math.min(1, p['p' + i] ?? 0.5)) });
+  return out;
+}
+
+/** Every colour of a gradient with its place from 0 to 1. */
+export function gradientStops(p: Record<string, any>): [number, string][] {
+  const c0 = p.c0 || '#4C8DFF', c1 = p.c1 || '#FF4D8D', range = Math.max(0.02, Math.min(1, p.range ?? 1)), start = (1 - range) / 2;
+  if (p.mono) {
+    // shades of one colour
+    const [r, g, b] = hexRgb(c0), to = (v: number, k: number) => `rgb(${[r, g, b].map((q) => Math.round(q + (v - q) * k)).join()})`, me = to(0, 0);
+    const list: [number, string][] = p.mono === 'light' ? [[0, me], [1, to(255, 0.85)]] : p.mono === 'dark' ? [[0, me], [1, to(0, 0.8)]]
+      : p.mono === 'clear' ? [[0, me], [1, `rgba(${r},${g},${b},0)`]] : [[0, to(255, 0.75)], [0.5, me], [1, to(0, 0.7)]];
+    return list.map(([t, c]) => [start + t * range, c]);
+  }
+  const all = [{ color: c0, at: 0 }, ...midColors(p).sort((a, b) => a.at - b.at), { color: c1, at: 1 }];
+  const out: [number, string][] = [], steps = 12;
+  for (let k = 0; k < all.length - 1; k++) for (let i = k ? 1 : 0; i <= steps; i++) {
+    const t = i / steps;
+    out.push([start + (all[k].at + (all[k + 1].at - all[k].at) * t) * range, mixHue(all[k].color, all[k + 1].color, t)]);
+  }
+  return out;
+}
+
 function drawGradient(p: Record<string, any>, ctx: AnyCtx, area: Rect) {
   const x0 = p.x0 ?? area.x, y0 = p.y0 ?? area.y, x1 = p.x1 ?? area.x + area.w, y1 = p.y1 ?? area.y + area.h;
   const g = p.kind === 'radial'
     ? ctx.createRadialGradient(x0, y0, 0, x0, y0, Math.max(1, Math.hypot(x1 - x0, y1 - y0)))
     : ctx.createLinearGradient(x0, y0, x1, y1);
-  const c0 = p.c0 || '#4C8DFF', c1 = p.c1 || '#FF4D8D';
-  const range = Math.max(0.02, Math.min(1, p.range ?? 1));
-  const start = (1 - range) / 2;
-  const steps = 12;
-  for (let i = 0; i <= steps; i++) {
-    const t = i / steps;
-    g.addColorStop(start + t * range, mixHue(c0, c1, t));
-  }
+  for (const [t, c] of gradientStops(p)) g.addColorStop(t, c);
   ctx.globalAlpha *= Math.max(0, Math.min(1, p.strength ?? 1));
   ctx.fillStyle = g;
   ctx.fillRect(area.x - 4, area.y - 4, area.w + 8, area.h + 8);

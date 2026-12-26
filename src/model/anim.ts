@@ -204,6 +204,7 @@ const NAMES: Record<string, string> = {
   name: 'Name', visible: 'Visible', opacity: 'Opacity', blend: 'Blend mode', reference: 'Reference', ignoreParentHide: 'Cannot be hidden by parent',
   locked: 'Lock', color: 'Colour', noOnion: 'Leave out of onion skin', noCopy: 'Don’t copy to next frame', x: 'Position X', y: 'Position Y',
   'props.w': 'Size', 'props.rot': 'Rotation', 'props.points': 'Outline', 'props.thickness': 'Line thickness', 'props.c0': 'Colour 1', 'props.c1': 'Colour 2',
+  'props.n': 'Number of colours', ...Object.fromEntries([1, 2, 3, 4, 5, 6].flatMap((i) => [['props.k' + i, `Middle colour ${i}`], ['props.p' + i, `Middle colour ${i} position`]])),
 };
 
 export function pathLabel(path: string) {
