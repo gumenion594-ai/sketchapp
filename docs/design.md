@@ -259,6 +259,9 @@ A Material changes the look of the object it sits under, on 2D and 3D objects al
 | Gold | Polished warm yellow metal, with deep orange-brown shadows. (Planned) |
 | Copper | Polished reddish-orange metal, with dark brown shadows. (Planned) |
 | Wood | Brown, with grain lines and rings, and a soft, low shine. (Planned) |
+| Translucent plastic | Lets light and colour through, but blurs what is behind it. (Planned) |
+
+The exact look of the planned materials is being chosen first, from free (CC0) textures by ambientCG and Poly Haven.
 
 On 3D objects, Materials respond to Lighting objects. On 2D objects, the look is built from the parent's outline, for example highlights along one edge.
 
@@ -602,7 +605,7 @@ Big new parts:
 
 - [x] 3D: the 3D view, Mesh, Plane, Dummy, Lighting and painting on surfaces
 - [x] Material, with its presets
-- [ ] More Material presets: cardboard, liquid chrome, tinfoil, gold, copper and wood
+- [ ] More Material presets: cardboard, liquid chrome, tinfoil, gold, copper, wood and translucent plastic
 - [x] Particle
 
 Still open in 3D:
