@@ -1,6 +1,6 @@
 # Sketchapp design document
 
-Copy of the design document, December 26, 2026.
+Copy of the design document, December 27, 2026.
 
 ## What Sketchapp is
 
@@ -253,6 +253,12 @@ A Material changes the look of the object it sits under, on 2D and 3D objects al
 | Matte | No shine at all; soft, even shading. |
 | Rubber | Dull, with a faint, wide highlight. |
 | Water | Transparent, with gentle distortion of what is underneath and soft highlights. |
+| Cardboard | Brown and dull, with fine paper fibres and faint straight ridges. (Planned) |
+| Liquid chrome | Mirror-like and flowing, with smooth, wavy bands of bright and dark. (Planned) |
+| Tinfoil | Silver and crinkled, with many small, sharp creases that catch the light. (Planned) |
+| Gold | Polished warm yellow metal, with deep orange-brown shadows. (Planned) |
+| Copper | Polished reddish-orange metal, with dark brown shadows. (Planned) |
+| Wood | Brown, with grain lines and rings, and a soft, low shine. (Planned) |
 
 On 3D objects, Materials respond to Lighting objects. On 2D objects, the look is built from the parent's outline, for example highlights along one edge.
 
@@ -596,6 +602,7 @@ Big new parts:
 
 - [x] 3D: the 3D view, Mesh, Plane, Dummy, Lighting and painting on surfaces
 - [x] Material, with its presets
+- [ ] More Material presets: cardboard, liquid chrome, tinfoil, gold, copper and wood
 - [x] Particle
 
 Still open in 3D:
