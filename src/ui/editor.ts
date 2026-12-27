@@ -3996,21 +3996,18 @@ export class Editor {
     this.thumbTimer = window.setTimeout(async () => {
       const ids = [...this.pendingThumbs];
       this.pendingThumbs.clear();
+      // the old previews stay until the new ones are in the list
+      const gone: string[] = [], swap = (i: string, b: Blob | null) => { const was = this.thumbs.get(i); if (was) gone.push(was); if (b) this.thumbs.set(i, URL.createObjectURL(b)); else this.thumbs.delete(i); };
       for (const i of ids) {
         const lo = this.layers.has(i) ? null : findObj(this.root, i);
         if (lo && LOOKS.includes(lo.type)) {
-          const c = this.lookThumb(lo), was = this.thumbs.get(i);
-          if (was) URL.revokeObjectURL(was);
-          this.thumbs.delete(i);
-          if (c) this.thumbs.set(i, URL.createObjectURL(await c.convertToBlob()));
+          const c = this.lookThumb(lo);
+          swap(i, c ? await c.convertToBlob() : null);
           continue;
         }
         const l = this.layers.get(i);
-        const old = this.thumbs.get(i);
-        if (old) URL.revokeObjectURL(old);
-        this.thumbs.delete(i);
         const b = l?.bounds();
-        if (!l || !b) continue;
+        if (!l || !b) { swap(i, null); continue; }
         const W = 72, H = 48;
         const c = new OffscreenCanvas(W, H);
         const ctx = c.getContext('2d')!;
@@ -4019,10 +4016,10 @@ export class Editor {
         ctx.scale(s, s);
         ctx.translate(-b.x0, -b.y0);
         for (const [k, t] of l.tiles) { const [tx, ty] = parseKey(k); ctx.drawImage(t, tx * TILE, ty * TILE); }
-        const blob = await c.convertToBlob();
-        this.thumbs.set(i, URL.createObjectURL(blob));
+        swap(i, await c.convertToBlob());
       }
       this.renderPanel();
+      setTimeout(() => gone.forEach((u) => URL.revokeObjectURL(u)), 1000);
     }, 400);
   }
 
