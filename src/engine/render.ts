@@ -11,7 +11,8 @@ import { videoFrame } from './video';
 import { drawLook, drawMask, applyEffect, FILL_TYPES, followsShape, drawShapeRings, textBounds, objMatrix, outlineLoops, outlinePath, samplePath, getImage } from './objects';
 import { applyMaterial } from './material';
 import { drawParticles, frameClock, type Source } from './particles';
-import { is3D, get3D, load3D, surfaceSize } from './bridge3d';
+import { is3D, get3D, load3D, surfaceSize, frostOf } from './bridge3d';
+import { isSkin, skinReady } from './skins';
 import { onFontLoaded } from './fonts';
 
 type AnyCtx = CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D;
@@ -60,6 +61,7 @@ function stampOf(objs: Obj[], env: RenderEnv): string {
     if (o.type === 'drawing') lay(o.id);
     lay(eraseId(o.id));
     if (o.props?.src && o.type !== 'mesh') s += getImage(o.props.src) ? 1 : 0;
+    if (o.type === 'material') s += skinReady(o.props?.preset) ? 1 : 0;
     if (o.type === 'video') s += 'v' + env.videoAt?.(o);
     if (o.type === 'particle') s += 't' + frameClock.get(env.layers);
     if (env.live?.ids.has(o.id)) s += env.live.m.toString();
@@ -89,11 +91,13 @@ export function surfacePicture(o: Obj, env: RenderEnv): OffscreenCanvas | null {
   const kids = o.children.filter((c) => !is3D(c) && c.type !== 'material' && c.type !== 'lighting' && !(env.exporting && c.reference));
   if (!kids.some((c) => anyShown(c, false))) return null;
   const { w, h } = surfaceSize(o), p = o.props ?? {};
-  return surfaces.get([o.type, w, h, p.color, p.paper, p.form === 'model' ? !!get3D()?.modelPicture(p.src) : 0, stampOf(kids, env)].join('|'), () => {
+  // a material with its own colour goes under what is painted on the surface
+  const bare = o.children.some((c) => c.type === 'material' && c.visible && isSkin(c.props?.preset));
+  return surfaces.get([o.type, bare, w, h, p.color, p.paper, p.form === 'model' ? !!get3D()?.modelPicture(p.src) : 0, stampOf(kids, env)].join('|'), () => {
     const c = new OffscreenCanvas(w, h), g = c.getContext('2d')!;
-    if (!(o.type === 'plane' && p.paper === false)) { g.fillStyle = p.color ?? (o.type === 'plane' ? '#ffffff' : '#dcdce0'); g.fillRect(0, 0, w, h); }
+    if (!bare && !(o.type === 'plane' && p.paper === false)) { g.fillStyle = p.color ?? (o.type === 'plane' ? '#ffffff' : '#dcdce0'); g.fillRect(0, 0, w, h); }
     const own = p.form === 'model' ? get3D()?.modelPicture(p.src) : null;
-    if (own) g.drawImage(own, 0, 0, w, h);
+    if (own && !bare) g.drawImage(own, 0, 0, w, h);
     new Renderer().render(g, new DOMMatrix(), w, h, holder(kids), { ...env, docW: w, docH: h, margin: 0, marginY: 0, clipToCanvas: true, flat: true });
     return c;
   });
@@ -194,7 +198,7 @@ class Pass {
         else if (c.type === 'color' && on && c.opacity > 0.99 && c.blend === 'source-over') this.solid = true;
       } };
       top(root, hidden);
-      if (root.children.some((c) => c.type === 'material' && c.visible && ['glass', 'water'].includes(c.props?.preset))) this.solid = false;
+      if (root.children.some((c) => c.type === 'material' && c.visible && ['glass', 'water', 'frosted'].includes(c.props?.preset))) this.solid = false;
       const go = (o: Obj, hid: boolean) => { if (this.skip(o)) return; const on = o.visible && (!hid || o.ignoreParentHide); if (o.type === 'lighting' && on) this.lights.push(this.moved(o)); o.children.forEach((c) => go(c, !on)); };
       root.children.forEach((c) => go(c, hidden));
     }
@@ -293,16 +297,16 @@ class Pass {
       if (on) to.push(this.moved(o));
       for (const c of o.children) if (is3D(c)) add(c, !on, to);
     };
-    const flush = () => { if (batch.length) this.solids(batch, out, 'source-over'); batch = []; };
+    const flush = () => { if (batch.length) this.solids(batch, out, 'source-over', level, reg); batch = []; };
     for (const c of list) {
       if (!is3D(c)) { if (c.type !== 'lighting') { flush(); this.node(c, out, level, hidden, parent, reg); } continue; }
       if (this.env.flat) continue;
-      if (c.blend !== 'source-over') { flush(); const one: Obj[] = []; add(c, hidden, one); if (one.length) this.solids(one, out, c.blend); } else add(c, hidden, batch);
+      if (c.blend !== 'source-over') { flush(); const one: Obj[] = []; add(c, hidden, one); if (one.length) this.solids(one, out, c.blend, level, reg); } else add(c, hidden, batch);
     }
     flush();
   }
 
-  private solids(objs: Obj[], out: AnyCtx, blend: GlobalCompositeOperation) {
+  private solids(objs: Obj[], out: AnyCtx, blend: GlobalCompositeOperation, level: number, reg: Region) {
     const e = get3D(), env = this.env;
     if (!e) { void load3D().catch(() => {}); return; }
     const W = env.docW, H = env.docH, area = env.clipToCanvas ? { x: 0, y: 0, w: W, h: H } : workRect(env);
@@ -327,12 +331,36 @@ class Pass {
     const pics = new Map(objs.map((o) => [o.id, surfacePicture(o, env)]));
     const bare = (o: Obj): Obj => ({ ...o, children: o.children.filter((c) => c.type === 'material' || (c.type === 'color' && (o.type === 'dummy' || o.type === 'lighting'))) });
     const ids = objs.map((o) => { const s = pics.get(o.id); return s ? picId(s) : 0; }).join();
-    const pic = e.picture({ objs: objs.map(bare), lights: this.lights.map(bare), docW: W, docH: H, rect, px, solid: this.solid, surface: (o) => pics.get(o.id) ?? null, stamp: ids });
-    out.save();
-    out.setTransform(this.m);
-    out.globalCompositeOperation = blend;
-    out.drawImage(pic, rect.x, rect.y, rect.w, rect.h);
-    out.restore();
+    const shot = { objs: objs.map(bare), lights: this.lights.map(bare), docW: W, docH: H, rect, px, solid: this.solid, surface: (o: Obj) => pics.get(o.id) ?? null, stamp: ids };
+    const put = (to: AnyCtx, pic: OffscreenCanvas, how: GlobalCompositeOperation) => { to.save(); to.setTransform(this.m); to.globalCompositeOperation = how; to.drawImage(pic, rect.x, rect.y, rect.w, rect.h); to.restore(); };
+    const frosted = objs.filter((o) => frostOf(o));
+    if (!frosted.length) { put(out, e.picture(shot), blend); return; }
+    // translucent plastic: first everything else, then that blurred through the plastic, then the plastic
+    put(out, e.picture({ ...shot, pass: 'rest' }), blend);
+    if (blend === 'source-over') this.frost(out, Math.max(...frosted.map((o) => (frostOf(o)!.props?.frost ?? 14) * frostOf(o)!.opacity)), level, reg, (g) => put(g, e.picture({ ...shot, pass: 'mask' }), 'source-over'));
+    put(out, e.picture({ ...shot, pass: 'frosted' }), blend);
+  }
+
+  /** Blurs what is already in `out`, only where `draw` draws. */
+  private frost(out: AnyCtx, blur: number, level: number, reg: Region, draw: (g: OffscreenCanvasRenderingContext2D) => void) {
+    const r = blur * this.scale;
+    if (r < 0.3) return;
+    const mask = this.pool.get(level, this.w, this.h), g = this.pool.get(level + 1, this.w, this.h), src = (out as OffscreenCanvasRenderingContext2D).canvas;
+    const sharp = this.pool.get(level + 2, this.w, this.h);
+    draw(mask);
+    for (const [q, f] of [[g, `blur(${r}px)`], [sharp, 'none']] as const) {
+      q.setTransform(1, 0, 0, 1, 0, 0);
+      q.drawImage(mask.canvas, 0, 0);
+      q.globalCompositeOperation = 'source-in';
+      q.filter = f;
+      q.drawImage(src, reg.x, reg.y, reg.w, reg.h, reg.x, reg.y, reg.w, reg.h);
+      q.filter = 'none';
+      q.globalCompositeOperation = 'source-over';
+    }
+    // at the edge of the picture the blur runs out: what is there itself fills in
+    this.composite(g, sharp.canvas, 1, 'destination-over', reg);
+    this.composite(out, mask.canvas, 1, 'destination-out', reg);
+    this.composite(out, g.canvas, 1, 'lighter', reg);
   }
 
   /** Where a Particle's particles start: its parent's area, or the canvas. */
@@ -376,6 +404,15 @@ class Pass {
       const g = out as OffscreenCanvasRenderingContext2D, e = this.erased(o);
       const run = () => {
         if (o.type === 'effect') { applyEffect(o, g, this.scale, this.m.e, this.m.f); return; }
+        if (parent.type === 'shape' && (isSkin(o.props?.preset) || o.props?.preset === 'frosted')) {
+          // these have a colour of their own, so an empty Shape is filled with them
+          const fill = this.pool.get(level, this.w, this.h);
+          this.maskOf(parent, fill);
+          fill.globalCompositeOperation = 'source-in';
+          fill.fillStyle = isSkin(o.props?.preset) ? '#ffffff' : '#d9e8f2'; fill.setTransform(1, 0, 0, 1, 0, 0); fill.fillRect(0, 0, this.w, this.h);
+          fill.globalCompositeOperation = 'source-over';
+          this.composite(g, fill.canvas, 1, 'destination-over', reg);
+        }
         const under = parent.type === 'canvas' || NO_CLIP.includes(parent.type) ? parent.children.slice(0, parent.children.indexOf(o) + 1) : [parent];
         applyMaterial(o, g, this.scale, this.m.e, this.m.f, [this.w, this.h, this.m, stampOf(under, this.env)].join('|'), () => {
           if (parent.type === 'canvas' || NO_CLIP.includes(parent.type)) return g.canvas;
@@ -387,7 +424,7 @@ class Pass {
           cut.drawImage(mask.canvas, 0, 0);
           cut.globalCompositeOperation = 'source-over';
           return cut.canvas;
-        });
+        }, (parent.type === 'canvas' || NO_CLIP.includes(parent.type) ? this.m : this.mat(parent)).inverse());
       };
       if (!e) { run(); return; }
       if (o.type === 'material') level += 2;
@@ -448,6 +485,11 @@ class Pass {
       }
     }
     if (er) this.applyErase(o, er, buf, level + 1);
+    const fr = shown && !group && o.blend === 'source-over' ? frostOf(o) : null;
+    if (fr) this.frost(out, (fr.props?.frost ?? 14) * fr.opacity * (fr.props?.strength ?? 1), level + 1, reg, (g) => {
+      this.maskOf(o, g, parent);
+      if (er) this.applyErase(o, er, g, level + 3);
+    });
     this.composite(out, buf.canvas, shown ? o.opacity : 1, shown ? o.blend : 'source-over', rr);
   }
 

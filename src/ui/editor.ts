@@ -25,6 +25,7 @@ import { findAreas, traceMask, toOutline, FoundArea } from '../engine/trace';
 import { extractLines, LINE_DEFAULTS } from '../engine/lines';
 import { gradientEditor } from './gradientEditor';
 import { MATERIALS, applyMaterial } from '../engine/material';
+import { SKINS, isSkin } from '../engine/skins';
 import { PARTICLES, frameClock } from '../engine/particles';
 import { is3D, get3D, load3D, on3DReady, ready3D, surfaceSize, walkFlat, JOINTS, POSES } from '../engine/bridge3d';
 import type { View3D } from './view3d';
@@ -3962,7 +3963,7 @@ export class Editor {
     }
     if (o.type === 'material' || o.type === 'effect') {
       // a small ball in that material; for an effect, before and after side by side
-      if (o.type === 'material') { g.fillStyle = '#8fa3b8'; g.beginPath(); g.arc(W / 2, H / 2, 21, 0, 6.3); g.fill(); applyMaterial({ ...o, id: o.id + 'th', props: { ...o.props, depth: 18, bands: 40 } }, g, 1, 0, 0, Math.random() + '', () => c); return c; }
+      if (o.type === 'material') { g.fillStyle = '#8fa3b8'; g.beginPath(); g.arc(W / 2, H / 2, 21, 0, 6.3); g.fill(); applyMaterial({ ...o, id: o.id + 'th', props: { ...o.props, depth: 18, bands: 40, tile: 0.13 } }, g, 1, 0, 0, Math.random() + '', () => c); return c; }
       const half = (x: OffscreenCanvasRenderingContext2D) => { const gr = x.createLinearGradient(0, 0, 0, H); gr.addColorStop(0, '#ff9d5c'); gr.addColorStop(1, '#3f6fd8'); x.fillStyle = gr; x.fillRect(0, 0, 36, H); x.fillStyle = '#ffe27a'; x.beginPath(); x.arc(18, 20, 10, 0, 6.3); x.fill(); };
       half(g);
       const a = new OffscreenCanvas(36, H), ag = a.getContext('2d', { willReadFrequently: true })!; half(ag);
@@ -4666,6 +4667,13 @@ export class Editor {
         const under = findParent(this.root, o.id), deep = !!under && is3D(under);
         sel('Preset', 'preset', 'metal', MATERIALS);
         num('Strength', 'strength', 1, 0, 1, 0.01, pct);
+        const pre = P.preset ?? 'metal', skin = isSkin(pre) ? SKINS[pre] : null;
+        if (skin) {
+          num('Material colour', 'own', skin.own, 0, 1, 0.01, pct);
+          if (pre !== 'gold') num(pre === 'chrome' ? 'Wave size' : pre === 'polychrome' ? 'Colour band size' : 'Texture size', 'tile', 1, 0.2, 4, 0.05, (v) => Math.round(v * 100) + '%');
+          if (pre === 'chrome' || pre === 'polychrome') num(pre === 'chrome' ? 'Flow' : 'Colour shift', 'flow', 0, 0, 5, 0.01, (v) => v.toFixed(2));
+        }
+        if (pre === 'frosted') num('Blur behind', 'frost', 14, 0, 60, 1, (v) => v ? v + ' px' : 'Off');
         if (!deep) {
           num('Rounding', 'depth', 60, 4, 300, 1, (v) => v + ' px');
           num('Light from', 'light', 225, 0, 360, 5, (v) => v + '°');
@@ -4673,6 +4681,7 @@ export class Editor {
         }
         box.append(h('p', { class: 'pm-note' }, deep ? 'Changes the surface of the object it is in. It reacts to Lighting objects.'
           : 'Changes how its parent looks. Right under the Canvas, Glass makes the canvas see-through.'));
+        if (skin) box.append(h('p', { class: 'pm-note' }, 'Turn Material colour down to let the object’s own colours show through.' + (pre === 'chrome' || pre === 'polychrome' ? ` In an Animation, change ${pre === 'chrome' ? 'Flow' : 'Colour shift'} on two frames to make it move.` : '')));
         break;
       }
       case 'particle': {

@@ -7,7 +7,9 @@ import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { OBJLoader } from 'three/examples/jsm/loaders/OBJLoader.js';
 import { Obj } from '../model/types';
-import { is3D, tell3DReady } from './bridge3d';
+import { is3D, tell3DReady, frostOf } from './bridge3d';
+import { SKINS, isSkin, skinFiles, skinReady, folds, type Pixels } from './skins';
+import { TessellateModifier } from 'three/examples/jsm/modifiers/TessellateModifier.js';
 
 export interface Rect3 { x: number; y: number; w: number; h: number }
 export interface Shot {
@@ -20,7 +22,10 @@ export interface Shot {
   surface: (o: Obj) => OffscreenCanvas | null;
   /** Changes whenever a surface picture may have changed; null = don't keep this picture. */
   stamp: string | null;
+  /** Translucent plastic is drawn apart, over a blurred copy of the rest: everything else, its outline, or itself. */
+  pass?: 'rest' | 'mask' | 'frosted';
 }
+export interface Rooms { room: THREE.Texture; studio: () => THREE.Texture | null }
 
 const D = Math.PI / 180;
 const FORMS = ['cube', 'sphere', 'cylinder', 'cone', 'pyramid', 'torus', 'capsule', 'model'];
@@ -36,13 +41,15 @@ function look(preset: string | undefined, strength: number): Partial<THREE.MeshP
     case 'plastic': return { metalness: 0, roughness: 0.6 - 0.35 * k, clearcoat: 0.6 * k, clearcoatRoughness: 0.2, envMapIntensity: 0.35 };
     case 'rubber': return { metalness: 0, roughness: 0.85, sheen: 0.4 * k, sheenRoughness: 0.6, envMapIntensity: 0.12 };
     case 'water': return { metalness: 0, roughness: 0.12, transparent: true, opacity: 1 - 0.55 * k, envMapIntensity: 1.1, clearcoat: 0.5, side: THREE.DoubleSide, depthWrite: false };
+    case 'frosted': return { metalness: 0, roughness: 0.42, transparent: true, opacity: 1 - 0.42 * k, envMapIntensity: 0.4, clearcoat: 0.35 * k, clearcoatRoughness: 0.35, depthWrite: false };
     default: return { metalness: 0, roughness: 1, envMapIntensity: 0 };
   }
 }
 
 export class Engine3D {
   private gl: THREE.WebGLRenderer | null = null;
-  private env: THREE.Texture | null = null;
+  private env: Rooms | null = null;
+  private maps = new Map<string, THREE.Texture>();
   private geos = new Map<string, THREE.BufferGeometry>();
   private models = new Map<string, THREE.Object3D | null>();
   private loads = new Map<string, Promise<THREE.Object3D>>();
@@ -60,7 +67,150 @@ export class Engine3D {
   }
 
   /** Soft room reflections, for shiny materials. */
-  environment(gl: THREE.WebGLRenderer) { const g = new THREE.PMREMGenerator(gl), t = g.fromScene(new RoomEnvironment(), 0.03).texture; g.dispose(); return t; }
+  environment(gl: THREE.WebGLRenderer): Rooms {
+    const g = new THREE.PMREMGenerator(gl), room = g.fromScene(new RoomEnvironment(), 0.03).texture; g.dispose();
+    let studio: THREE.Texture | null = null;
+    // a photographed studio, for metals that act like a mirror
+    return { room, studio: () => {
+      const f = studio ? null : skinFiles('gold')?.studio;
+      if (f) {
+        const n = f.w * f.h, d = new Uint16Array(n * 4), one = THREE.DataUtils.toHalfFloat(1), lut = new Uint16Array(256).map((_, i) => THREE.DataUtils.toHalfFloat(24 * Math.pow(i / 255, 4)));
+        for (let i = 0; i < n * 4; i += 4) { d[i] = lut[f.d[i]]; d[i + 1] = lut[f.d[i + 1]]; d[i + 2] = lut[f.d[i + 2]]; d[i + 3] = one; }
+        const t = new THREE.DataTexture(d, f.w, f.h, THREE.RGBAFormat, THREE.HalfFloatType, THREE.EquirectangularReflectionMapping, undefined, undefined, THREE.LinearFilter, THREE.LinearFilter);
+        t.flipY = true; t.needsUpdate = true;
+        const q = new THREE.PMREMGenerator(gl); studio = q.fromEquirectangular(t).texture; q.dispose(); t.dispose();
+      }
+      return studio;
+    } };
+  }
+
+  // ---------- materials with their own look ----------
+  /** How many times a texture goes around an object. */
+  private repeat(o: Obj, rep: number, tile: number): [number, number] {
+    const p = o.props ?? {}, k = rep / Math.max(0.02, tile), f = o.type === 'mesh' ? (FORMS.includes(p.form) ? p.form : 'cube') : o.type;
+    if (f === 'plane') return [(p.w ?? 600) / 600 * k, (p.h ?? 600) / 600 * k];
+    if (f === 'dummy') return [k * 0.5, k * 0.5];
+    if (f === 'cube') return [3 * k, 2 * k];
+    if (f === 'pyramid' || f === 'cylinder' || f === 'cone') return [Math.max(1, Math.round(3 * k)), 1.5 * k];
+    return [Math.max(1, Math.round(2 * k)), k];
+  }
+
+  private texture(key: string, make: () => OffscreenCanvas, srgb: boolean) {
+    let t = this.maps.get(key);
+    if (!t) {
+      t = new THREE.CanvasTexture(make() as unknown as HTMLCanvasElement);
+      t.wrapS = t.wrapT = THREE.RepeatWrapping; t.anisotropy = 8; if (srgb) t.colorSpace = THREE.SRGBColorSpace;
+      if (this.maps.size > 60) { this.maps.forEach((x) => x.dispose()); this.maps.clear(); }
+      this.maps.set(key, t);
+    }
+    return t;
+  }
+
+  /** The same texture, repeated this often. Kept, so it isn't sent to the graphics card again for every picture. */
+  private tiled(t: THREE.Texture, key: string, rx: number, ry: number) {
+    const k = [key, rx, ry].join();
+    let c = this.maps.get(k);
+    if (!c) { c = t.clone(); c.repeat.set(rx, ry); this.maps.set(k, c); }
+    return c;
+  }
+
+  /** Splits the bumps file (sideways, up, shine next to each other) into the textures three.js wants. */
+  private bumps(name: string, b: Pixels, shine: boolean) {
+    return this.texture(name + (shine ? '~r' : '~n'), () => {
+      const w = b.w / 3, c = new OffscreenCanvas(w, b.h), g = c.getContext('2d')!, out = g.createImageData(w, b.h), O = out.data;
+      for (let y = 0; y < b.h; y++) for (let x = 0; x < w; x++) {
+        const i = (y * w + x) * 4, k = (y * b.w + x) * 4;
+        if (shine) O[i] = O[i + 1] = O[i + 2] = b.d[k + w * 8];
+        else { const u = b.d[k], v = b.d[k + w * 4], nx = u / 127.5 - 1, ny = v / 127.5 - 1; O[i] = u; O[i + 1] = v; O[i + 2] = 127.5 + 127.5 * Math.sqrt(Math.max(0, 1 - nx * nx - ny * ny)); }
+        O[i + 3] = 255;
+      }
+      g.putImageData(out, 0, 0); return c;
+    }, false);
+  }
+
+  /** Cardboard, wood, gold…: colour, bumps and reflections of their own, with what is painted on the object on top. */
+  private skin(o: Obj, mt: Obj, colour: string, picture: OffscreenCanvas | null, env: Rooms | null, bin?: { dispose(): void }[]): THREE.MeshPhysicalMaterial {
+    const mp = mt.props ?? {}, S = SKINS[mp.preset], F = skinFiles(mp.preset), k = Math.max(0, Math.min(1, (mp.strength ?? 1) * mt.opacity)), own = (mp.own ?? S.own) * k;
+    const m = new THREE.MeshPhysicalMaterial({ metalness: S.metal ? k : 0, roughness: 0.85 + (S.rough - 0.85) * k, envMap: (S.metal ? env?.studio() : null) ?? env?.room ?? null, envMapIntensity: !S.metal ? 0.25 : { chrome: 0.8, foil: 0.95, gold: 1.35 }[mp.preset as string] ?? 1.1 });
+    const [rx, ry] = this.repeat(o, S.rep, mp.tile ?? 1), flat = '#' + new THREE.Color(colour).lerp(new THREE.Color(S.color), own).getHexString();
+    if (F?.pic && own > 0) {
+      const pic = F.pic, tile = () => {
+        const c = new OffscreenCanvas(pic.w, pic.h), g = c.getContext('2d')!;
+        g.fillStyle = colour; g.fillRect(0, 0, pic.w, pic.h); g.globalAlpha = own; g.drawImage(pic.c, 0, 0); return c;
+      };
+      const key = [mp.preset, own, own < 1 ? colour : ''].join();
+      m.map = this.tiled(this.texture(key, tile, true), key, rx, ry);
+    } else m.color.set(flat);
+    if (picture) {
+      // what is painted on the surface lies over the material
+      const { w, h } = { w: picture.width, h: picture.height }, c = new OffscreenCanvas(w, h), g = c.getContext('2d')!, under = m.map?.image as OffscreenCanvas | undefined;
+      if (under) { const pt = g.createPattern(under, 'repeat')!; pt.setTransform(new DOMMatrix().translate(0, h).scale(w / rx / under.width, h / ry / under.height)); g.fillStyle = pt; } else g.fillStyle = flat;
+      g.fillRect(0, 0, w, h); g.drawImage(picture, 0, 0);
+      m.map = new THREE.CanvasTexture(c as unknown as HTMLCanvasElement); m.map.colorSpace = THREE.SRGBColorSpace; m.map.anisotropy = 4; m.color.set('#ffffff'); bin?.push(m.map);
+    }
+    if (F?.bumps) {
+      m.normalMap = this.tiled(this.bumps(mp.preset, F.bumps, false), mp.preset + '~n', rx, ry); m.roughnessMap = this.tiled(this.bumps(mp.preset, F.bumps, true), mp.preset + '~r', rx, ry);
+      m.normalScale.setScalar(k); m.roughness = 1;
+    }
+    const poly = mp.preset === 'polychrome';
+    if (poly) { m.metalness = 0.55 * k; m.clearcoat = 0.7 * k; m.clearcoatRoughness = 0.12; m.color.set(picture ? '#ffffff' : colour); }
+    if (S.metal) {
+      // deeper darks, like a photo; and flat sides bend a little, so they don't reflect one single colour
+      const deep = 1 + ({ chrome: 1.1, foil: 0.45, gold: 0.15 }[mp.preset as string] ?? 0) * k, bend = { gold: 0.035, copper: 0.06, foil: 0.06 }[mp.preset as string] ?? 0;
+      const u = { pcOwn: { value: own }, pcFlow: { value: mp.flow ?? 0 }, pcSize: { value: 1 / Math.max(0.05, mp.tile ?? 1) }, pcDeep: { value: deep }, pcBend: { value: bend * k } };
+      m.onBeforeCompile = (c) => {
+        Object.assign(c.uniforms, u);
+        c.vertexShader = c.vertexShader.replace('#include <common>', '#include <common>\nvarying vec3 pcAt;').replace('#include <begin_vertex>', '#include <begin_vertex>\npcAt = position' + (o.type === 'plane' ? ' / 600.0' : '') + ';');
+        c.fragmentShader = c.fragmentShader.replace('#include <common>', '#include <common>\nvarying vec3 pcAt; uniform float pcOwn, pcFlow, pcSize, pcDeep, pcBend;')
+          .replace('#include <normal_fragment_maps>', '#include <normal_fragment_maps>\n' + (poly ? `
+            { vec3 q = pcAt * pcSize; float wob = sin(q.x * 5.1 + sin(q.y * 4.3 + 1.0) * 1.3) * 0.12 + sin(q.z * 4.7 + q.y * 3.1) * 0.1;
+              float t = (q.x * 0.55 + q.y * 0.85 + q.z * 0.45 + normal.x * 0.45 + normal.y * 0.35 + dot(normal, normalize(vViewPosition)) * 0.5 + wob + pcFlow) * 6.2832;
+              vec3 c = 0.5 + 0.5 * cos(t - vec3(0.0, 2.0944, 4.1888)); diffuseColor.rgb = mix(diffuseColor.rgb, 0.06 + 0.94 * c * c, pcOwn); }`
+            : 'normal = normalize(normal + pcBend * vec3(sin(pcAt.x * 6.0 + pcAt.y * 2.0 + 0.7), sin(pcAt.y * 6.5 + pcAt.z * 5.0), 0.0));'))
+          .replace('#include <opaque_fragment>', 'outgoingLight = pow(max(outgoingLight, vec3(0.0)), vec3(pcDeep));\n#include <opaque_fragment>');
+      };
+      m.customProgramCacheKey = () => 'skin' + poly + (o.type === 'plane');
+    }
+    return m;
+  }
+
+  /** The object's form in liquid folds. */
+  private melted(o: Obj, k: number, tile: number, flow: number): THREE.BufferGeometry {
+    const p = o.props ?? {}, form = FORMS.includes(p.form) ? p.form : 'cube', base = o.type === 'plane' ? `plane${p.w}x${p.h}` : form, key = ['melted', base, k, tile, flow].join();
+    const had = this.geos.get(key);
+    if (had) return had;
+    const u = o.type === 'plane' ? Math.max(p.w ?? 600, p.h ?? 600) : 1;
+    let g = this.geos.get('fine' + base);
+    if (!g) {
+      g = this.geo(o).clone(); g.deleteAttribute('normal'); g.clearGroups();
+      g = new TessellateModifier(0.034 * u, 14).modify(g);
+      // corners that are at the same place move together, so the skin stays closed
+      const a = g.attributes.position, ids = new Map<string, number>(), same = new Uint32Array(a.count), v = new THREE.Vector3(), c = new THREE.Vector3();
+      for (let i = 0; i < a.count; i++) { const s = `${Math.round(a.getX(i) / u * 1e4)},${Math.round(a.getY(i) / u * 1e4)},${Math.round(a.getZ(i) / u * 1e4)}`; let n = ids.get(s); if (n === undefined) ids.set(s, n = ids.size); same[i] = n; }
+      if (form === 'cube' && o.type === 'mesh') for (let i = 0; i < a.count; i++) { v.fromBufferAttribute(a, i); c.copy(v).clampScalar(-0.3, 0.3); v.sub(c).normalize().multiplyScalar(0.2).add(c); a.setXYZ(i, v.x, v.y, v.z); }
+      g.userData = { same, n: ids.size };
+      this.smooth(g);
+      this.geos.set('fine' + base, g);
+    }
+    const out = g.clone(), a = out.attributes.position, n = g.attributes.normal, f = 3.4 / Math.max(0.05, tile), amp = 0.12 * k * u;
+    out.userData = g.userData;
+    for (let i = 0; i < a.count; i++) { const x = a.getX(i), y = a.getY(i), z = a.getZ(i), d = folds(x / u * f, y / u * f, z / u * f, flow) * amp; a.setXYZ(i, x + n.getX(i) * d, y + n.getY(i) * d, z + n.getZ(i) * d); }
+    this.smooth(out);
+    if (this.geos.size > 60) { this.geos.forEach((x) => x.dispose()); this.geos.clear(); }
+    this.geos.set(key, out);
+    return out;
+  }
+
+  private smooth(g: THREE.BufferGeometry) {
+    const { same, n } = g.userData as { same: Uint32Array; n: number }, P = g.attributes.position.array, sum = new Float32Array(n * 3), out = new Float32Array(P.length);
+    for (let i = 0; i < P.length; i += 9) {
+      const ax = P[i + 3] - P[i], ay = P[i + 4] - P[i + 1], az = P[i + 5] - P[i + 2], bx = P[i + 6] - P[i], by = P[i + 7] - P[i + 1], bz = P[i + 8] - P[i + 2];
+      const x = ay * bz - az * by, y = az * bx - ax * bz, z = ax * by - ay * bx;
+      for (let k = 0; k < 3; k++) { const s = same[i / 3 + k] * 3; sum[s] += x; sum[s + 1] += y; sum[s + 2] += z; }
+    }
+    for (let i = 0; i < same.length; i++) { const s = same[i] * 3, l = Math.hypot(sum[s], sum[s + 1], sum[s + 2]) || 1; out[i * 3] = sum[s] / l; out[i * 3 + 1] = sum[s + 1] / l; out[i * 3 + 2] = sum[s + 2] / l; }
+    g.setAttribute('normal', new THREE.BufferAttribute(out, 3));
+  }
 
   camera(docW: number, docH: number, r: Rect3) {
     const dist = cameraDistance(docW, docH), near = dist * 0.02, k = near / dist;
@@ -192,13 +342,15 @@ export class Engine3D {
   }
 
   /** One object, placed in the scene. `picture` wraps around it. */
-  node(o: Obj, picture: OffscreenCanvas | null, bin?: { dispose(): void }[], env: THREE.Texture | null = this.env): THREE.Object3D {
+  node(o: Obj, picture: OffscreenCanvas | null, bin?: { dispose(): void }[], env: Rooms | null = this.env): THREE.Object3D {
     const p = o.props ?? {}, mt = o.children.find((c) => c.type === 'material' && c.visible);
     const lk = look(mt?.props?.preset, (mt?.props?.strength ?? 1) * (mt?.opacity ?? 1));
     let map: THREE.Texture | null = null;
     if (picture) { map = new THREE.CanvasTexture(picture as unknown as HTMLCanvasElement); map.colorSpace = THREE.SRGBColorSpace; map.anisotropy = 4; bin?.push(map); }
     const colour = o.type === 'dummy' ? o.children.find((c) => c.type === 'color' && c.visible)?.color ?? p.color ?? '#d8b283' : p.color ?? (o.type === 'plane' ? '#ffffff' : '#dcdce0');
-    const mat = new THREE.MeshPhysicalMaterial({ envMap: lk.envMapIntensity ? env : null, color: map ? '#ffffff' : colour, map, flatShading: p.form === 'pyramid', ...(o.type === 'plane' ? { side: p.oneSided ? THREE.FrontSide : THREE.DoubleSide } : {}), ...lk });
+    const own = isSkin(mt?.props?.preset) ? this.skin(o, mt!, colour, picture, env, bin) : null;
+    if (own) { own.flatShading = p.form === 'pyramid' && mt!.props!.preset !== 'chrome'; if (o.type === 'plane' && !p.oneSided) own.side = THREE.DoubleSide; }
+    const mat = own ?? new THREE.MeshPhysicalMaterial({ envMap: lk.envMapIntensity ? env?.room ?? null : null, color: map ? '#ffffff' : colour, map, flatShading: p.form === 'pyramid', ...(o.type === 'plane' ? { side: p.oneSided ? THREE.FrontSide : THREE.DoubleSide } : {}), ...lk });
     // a Plane shows only what is on it when its own paper is switched off
     if (o.type === 'plane' && p.paper === false) { mat.transparent = true; mat.alphaTest = 0.02; }
     if (o.opacity < 1) { mat.transparent = true; mat.opacity *= o.opacity; }
@@ -214,7 +366,10 @@ export class Engine3D {
         if (map || mt || p.recolor) x.material = mat;
         else if (o.opacity < 1) { const c = (x.material as THREE.Material).clone(); c.transparent = true; c.opacity = o.opacity; x.material = c; bin?.push(c); }
       });
-    } else body = new THREE.Mesh(this.geo(o), mat);
+    } else {
+      const melt = mt?.props?.preset === 'chrome' ? (mt.props.strength ?? 1) * mt.opacity : 0;
+      body = new THREE.Mesh(melt > 0 ? this.melted(o, melt, mt!.props!.tile ?? 1, mt!.props!.flow ?? 0) : this.geo(o), mat);
+    }
     const shade = p.shadows !== false;
     body.traverse((x) => { if (x instanceof THREE.Mesh) { x.castShadow = shade && !lk.transparent; x.receiveShadow = shade; } });
     const g = new THREE.Group();
@@ -265,18 +420,28 @@ export class Engine3D {
   // ---------- pictures ----------
   picture(s: Shot): OffscreenCanvas {
     const w = Math.max(1, Math.round(s.rect.w * s.px)), h = Math.max(1, Math.round(s.rect.h * s.px));
-    const key = s.stamp === null ? null : JSON.stringify([s.objs, s.lights, s.rect, s.docW, s.docH, w, h, s.solid, s.stamp], noSrc);
+    const key = s.stamp === null ? null : JSON.stringify([s.objs, s.lights, s.rect, s.docW, s.docH, w, h, s.solid, s.stamp, s.pass, s.objs.map((o) => o.children.every((c) => c.type !== 'material' || skinReady(c.props?.preset)))], noSrc);
     const had = key && this.kept.get(key);
     if (had) { this.kept.delete(key); this.kept.set(key, had); return had; }
     const gl = this.renderer(), scene = new THREE.Scene(), bin: { dispose(): void }[] = [];
-    for (const o of s.objs) scene.add(this.node(o, s.surface(o), bin));
+    // objects that only hide what is behind them in this pass
+    const block = new THREE.MeshBasicMaterial({ colorWrite: false }), white = new THREE.MeshBasicMaterial({ color: '#ffffff', side: THREE.DoubleSide });
+    bin.push(block, white);
+    for (const o of s.objs) {
+      const f = !!frostOf(o);
+      if (s.pass === 'rest' && f) continue;
+      const n = this.node(o, s.surface(o), bin);
+      if (s.pass === 'mask' || (s.pass === 'frosted' && !f)) n.traverse((x) => { if (x instanceof THREE.Mesh) x.material = f ? white : block; });
+      scene.add(n);
+    }
     this.light(scene, s.lights, s.docW, s.docH);
     if (s.solid) {
       const g = new THREE.PlaneGeometry(s.rect.w * 1.2, s.rect.h * 1.2), hide = new THREE.MeshBasicMaterial({ colorWrite: false }), catcher = new THREE.ShadowMaterial({ opacity: 0.32, depthWrite: false });
       const a = new THREE.Mesh(g, hide), b = new THREE.Mesh(g, catcher);
       a.position.set(s.rect.x + s.rect.w / 2, -s.rect.y - s.rect.h / 2, -0.5); a.renderOrder = -2;
       b.position.copy(a.position).setZ(0); b.receiveShadow = true; b.renderOrder = -1;
-      scene.add(a, b); bin.push(g, hide, catcher);
+      scene.add(a); if (!s.pass || s.pass === 'rest') scene.add(b);
+      bin.push(g, hide, catcher);
     }
     gl.setPixelRatio(1);
     gl.setSize(w, h, false);

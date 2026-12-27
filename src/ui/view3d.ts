@@ -5,7 +5,7 @@ import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { TransformControls } from 'three/examples/jsm/controls/TransformControls.js';
 import { Obj, cloneObj, findObj } from '../model/types';
-import { Engine3D, flat3D } from '../engine/three3d';
+import { Engine3D, flat3D, type Rooms } from '../engine/three3d';
 import { is3D, JOINTS } from '../engine/bridge3d';
 import { h, toast } from './dom';
 
@@ -36,7 +36,7 @@ export class View3D {
   private ro: ResizeObserver;
   private btns: Record<string, HTMLElement> = {};
   private alive = true;
-  private env: THREE.Texture;
+  private env: Rooms;
 
   constructor(private host: View3DHost, private engine: Engine3D, parent: HTMLElement) {
     const { width: W, height: H } = host.meta, big = Math.max(W, H);

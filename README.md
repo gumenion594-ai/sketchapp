@@ -58,6 +58,12 @@ Some brush tips and the pencil paper texture (in `public/brushes/`) come from
 licensed under [CC-BY 4.0](https://creativecommons.org/licenses/by/4.0/) — credit:
 David Revoy, www.davidrevoy.com. They were converted to alpha masks for Sketchapp.
 
+## Material credits
+
+The textures in `public/materials/` are made from CC0 (public domain) files: Cardboard001, Foil001,
+Metal047A and Wood026 by [ambientCG](https://ambientcg.com), and the studio reflections from
+Brown Photostudio 02 by [Poly Haven](https://polyhaven.com). They were resized, and the cardboard recoloured.
+
 ## Design document
 
 What the app does, how it is designed and what is built so far: [docs/design.md](docs/design.md).

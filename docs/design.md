@@ -253,15 +253,16 @@ A Material changes the look of the object it sits under, on 2D and 3D objects al
 | Matte | No shine at all; soft, even shading. |
 | Rubber | Dull, with a faint, wide highlight. |
 | Water | Transparent, with gentle distortion of what is underneath and soft highlights. |
-| Cardboard | Brown and dull, with fine paper fibres and faint straight ridges. (Planned) |
-| Liquid chrome | Mirror-like and flowing, with smooth, wavy bands of bright and dark. (Planned) |
-| Tinfoil | Silver and crinkled, with many small, sharp creases that catch the light. (Planned) |
-| Gold | Polished warm yellow metal, with deep orange-brown shadows. (Planned) |
-| Copper | Polished reddish-orange metal, with dark brown shadows. (Planned) |
-| Wood | Brown, with grain lines and rings, and a soft, low shine. (Planned) |
-| Translucent plastic | Lets light and colour through, but blurs what is behind it. (Planned) |
+| Cardboard | Brown and dull, torn in places so the straight ridges show. |
+| Liquid chrome | Mirror-like and flowing, with smooth, wavy bands of bright and dark. |
+| Tinfoil | Silver and crinkled, with many small, sharp creases that catch the light. |
+| Gold | Polished warm yellow metal, with deep orange-brown shadows. |
+| Copper | Polished reddish-orange metal, with dark brown shadows. |
+| Wood | Brown, with grain lines and rings, and a soft, low shine. |
+| Translucent plastic | Lets light and colour through, but blurs what is behind it. |
+| Polychrome | Shiny, with rainbow colours that flow across it and shift with the shape. |
 
-The exact look of the planned materials is being chosen first, from free (CC0) textures by ambientCG and Poly Haven.
+Cardboard, liquid chrome, tinfoil, gold, copper, wood and polychrome have a colour of their own. Material colour sets how much of it covers the object’s own colours. What is painted on a 3D object stays on top of its material. Texture size (or Wave size, or Colour band size) can be changed, and liquid chrome and polychrome can move in animations. The textures are free (CC0), from ambientCG and Poly Haven.
 
 On 3D objects, Materials respond to Lighting objects. On 2D objects, the look is built from the parent's outline, for example highlights along one edge.
 
@@ -567,6 +568,7 @@ The first working version is in the `gumenion594-ai/sketchapp` repository: a Tau
 - Bugs fixed: a deleted frame losing its drawing after Undo; Undo in the middle of a stroke; autosave dropping a lasso selection; the eraser grabbing Shape points; Enter pressing the last button again; cut-off buttons in the Frames box; an error when opening a document before its pens had loaded.
 - Checked in a desktop browser only. The speed of 3D on the tablet is not measured yet.
 - Gradients with more colours: one colour in shades, or two to eight colours. Each middle colour can be slid along the gradient on the canvas or in the menu, and can be keyframed. The gradient fill of the bucket has the same options. Tapping beside the Fill menu to close it no longer fills by accident.
+- New materials: cardboard, liquid chrome, tinfoil, gold, copper, wood, translucent plastic and polychrome, on flat and 3D objects. Liquid chrome bends the shape of a 3D object into folds (not of a Dummy or an imported model). Translucent plastic really blurs what is behind it. An empty Shape is filled with its material.
 
 **Decisions made while building Animation.** A new scene starts with one empty Drawing inside its Scene, so you can draw straight away. Onion skin only shows frames of the same scene. Keyframes are worked out only between two keyframes of the same setting; frames before the first or after the last keyframe keep their own values. A new frame copies the last frame’s objects without their keyframe marks. MP4 uses H.264 where the device can make it, otherwise VP9 inside the MP4.
 
@@ -605,7 +607,7 @@ Big new parts:
 
 - [x] 3D: the 3D view, Mesh, Plane, Dummy, Lighting and painting on surfaces
 - [x] Material, with its presets
-- [ ] More Material presets: cardboard, liquid chrome, tinfoil, gold, copper, wood and translucent plastic
+- [x] More Material presets: cardboard, liquid chrome, tinfoil, gold, copper, wood, translucent plastic and polychrome
 - [x] Particle
 
 Still open in 3D:

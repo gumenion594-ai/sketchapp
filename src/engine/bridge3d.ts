@@ -3,6 +3,7 @@
 
 import { Obj, walk } from '../model/types';
 import type { Engine3D } from './three3d';
+import { readySkins } from './skins';
 
 export const TYPES_3D = ['mesh', 'plane', 'dummy'];
 export const is3D = (o: Obj) => TYPES_3D.includes(o.type);
@@ -23,6 +24,7 @@ export function load3D(): Promise<Engine3D> {
 
 /** Before an export: 3D and its models must be there, because drawing itself can't wait. */
 export async function ready3D(roots: Obj[]) {
+  await readySkins(roots);
   const models = new Set<string>();
   let any = false;
   for (const r of roots) walk(r, (o) => { if (is3D(o)) { any = true; if (o.props?.src) models.add(o.props.src); } });
@@ -30,6 +32,9 @@ export async function ready3D(roots: Obj[]) {
   const e = await load3D();
   await Promise.all([...models].map((s) => e.model(s).catch(() => null)));
 }
+
+/** Translucent plastic blurs what is behind the object it is on. */
+export const frostOf = (o: Obj) => o.children.find((c) => c.type === 'material' && c.visible && c.props?.preset === 'frosted') ?? null;
 
 /** Size of the flat picture that wraps around an object. */
 export function surfaceSize(o: Obj): { w: number; h: number } {
