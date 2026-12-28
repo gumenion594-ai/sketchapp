@@ -14,7 +14,8 @@ import { SoundEditor } from './soundEditor';
 import { AudioBank, audioContext, soundClips, scheduleClips, renderMix, wavBlob, defaultSoundProps, Clip, SoundProps } from '../engine/audio';
 import { TRANSITIONS } from '../engine/transitions';
 import { TileLayer, TILE, snapshotBefore, snapshotAfter, tileFromSnapshot, tileIsEmpty, parseKey, tightBounds as layerBounds, layerPicture, drawInto, transformLayer, makeTile, TileCanvas, tileId, setTileId, markShared } from '../engine/tiles';
-import { Stroke, PenSettings, BrushDef, BUILTIN_BRUSHES, ERASER, Pt, onTipLoaded, preloadTips } from '../engine/brushes';
+import { gridPath, GridCells } from '../engine/grid';
+import { PIXEL_PEN, Stroke, PenSettings, BrushDef, BUILTIN_BRUSHES, ERASER, Pt, onTipLoaded, preloadTips } from '../engine/brushes';
 import { brushEditor, allBrushes } from './brushEditor';
 import { floodMask, paintMask, FillPaint } from '../engine/fill';
 import { FONTS, userFonts, importFont, onFontLoaded } from '../engine/fonts';
@@ -67,12 +68,17 @@ interface Settings {
   /** Clean curves: amount 0..1. */
   clean: { on: boolean; amount: number; keepCorners: boolean };
   fill: { mode: 'color' | 'gradient'; color2: string; /** Colours in the middle, or shades of one colour (see gradientStops). */ grad?: Record<string, any>; tolerance: number; grow: number; gap: number; asShape: boolean };
-  eraserKind: 'hard' | 'soft' | 'pressure';
+  eraserKind: 'hard' | 'soft' | 'pressure' | 'pixel';
+  /** Pixel pen: kind of pixels, pen width in pixels, whether the grid shows, and the eraser used before it. */
+  pixel: { hex: boolean; wide: number; grid: boolean; eraser?: Settings['eraserKind'] };
   symmetry: { mode: 'off' | 'line' | 'radial'; angle: number; count: number };
   perspective: { mode: 0 | 1 | 2 | 3 | 'free' | 'sphere' };
   /** Shadow and light pen tint, per brush id. */
   tints: Record<string, { on: boolean; amount: number }>;
 }
+
+/** Largest pixel of the Pixel pen, and how big a pixel must be on the screen for the grid to show. */
+const PIXEL_MAX = 128, GRID_MIN = 4;
 
 /** The working area reaches 70% of the canvas size past each edge. Fixed. */
 const WORK_MARGIN = 0.7;
@@ -94,6 +100,7 @@ function loadSettings(): Settings {
     clean: { on: false, amount: 0.4, keepCorners: true },
     fill: { mode: 'color', color2: '#ffffff', tolerance: 24, grow: 1, gap: 8, asShape: true },
     eraserKind: 'pressure',
+    pixel: { hex: false, wide: 1, grid: true },
     symmetry: { mode: 'off', angle: 90, count: 6 },
     perspective: { mode: 0 },
     tints: {},
@@ -104,7 +111,7 @@ function loadSettings(): Settings {
       ...def, ...s, pens: { ...pens, ...(s.pens || {}) },
       straighten: { ...def.straighten, ...(s.straighten || {}) }, clean: { ...def.clean, ...(s.clean || {}) }, fill: { ...def.fill, ...(s.fill || {}) },
       symmetry: { ...def.symmetry, ...(s.symmetry || {}) }, perspective: { ...def.perspective, ...(s.perspective || {}) },
-      tints: { ...(s.tints || {}) },
+      tints: { ...(s.tints || {}) }, pixel: { ...def.pixel, ...(s.pixel || {}) },
       tool: ['move', 'lasso', 'picker'].includes(s.tool) ? 'pen' : (s.tool || 'pen'),
     };
   } catch { /* ignore */ }
@@ -116,6 +123,7 @@ const ERASERS: Record<Settings['eraserKind'], Partial<BrushDef>> = {
   hard: { hardness: 0.98, sizePressure: 0, opacityPressure: 0 },
   soft: { hardness: 0.1, spacing: 0.06, sizePressure: 0, opacityPressure: 0.6 },
   pressure: {},
+  pixel: { sizePressure: 0, opacityPressure: 0 },
 };
 
 /** A row of buttons where one is on. */
@@ -1437,6 +1445,7 @@ export class Editor {
       // selection outline for the Move tool
       if (this.settings.tool === 'move' && !this.xformBox()) this.drawSelectionBox(ctx, scale, dpr);
     }
+    if (!this.exportView) this.drawPixelGrid(ctx, m, scale, dpr);
     if (!this.exportView) this.drawGuides(ctx, m, scale, dpr, wr);
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     this.zoomLabel.textContent = Math.round(Math.hypot(this.view.a, this.view.b) * 100) + '%';
@@ -1880,6 +1889,67 @@ export class Editor {
     return s;
   }
 
+  /** Changes the pen. With the Pixel pen the eraser takes whole pixels too, until another pen is picked. */
+  private pickPen(id: string) {
+    const s = this.settings, was = s.pen;
+    s.pen = id;
+    if (id === PIXEL_PEN && was !== id && s.eraserKind !== 'pixel') { s.pixel.eraser = s.eraserKind; s.eraserKind = 'pixel'; }
+    else if (id !== PIXEL_PEN && was === PIXEL_PEN && s.eraserKind === 'pixel') s.eraserKind = s.pixel.eraser ?? 'pressure';
+    this.saveSettings(); this.refreshTools(); this.requestRender();
+  }
+
+  private gridCells(): GridCells {
+    const p = this.settings.pixel, size = this.penSettings(BUILTIN_BRUSHES.find((b) => b.id === PIXEL_PEN)!).size;
+    return { size: Math.max(p.hex ? 4 : 1, Math.min(PIXEL_MAX, Math.round(size))), hex: p.hex, wide: p.wide };
+  }
+  /** Whether the current tool works on the pixel grid. */
+  private onGrid() {
+    const s = this.settings;
+    return s.tool === 'eraser' ? s.eraserKind === 'pixel' : (s.tool === 'pen' || s.tool === 'shape' || s.tool === 'fill') && s.pen === PIXEL_PEN;
+  }
+
+  /** The settings of the pixel grid, shared by the Pixel pen and the pixel eraser. */
+  private pixelSettings(): HTMLElement {
+    const s = this.settings.pixel, pen = this.penSettings(BUILTIN_BRUSHES.find((b) => b.id === PIXEL_PEN)!);
+    const box = h('div', { class: 'pixel-set' }), note = h('p', { class: 'pm-note' });
+    const changed = () => {
+      const g = this.gridCells(), w = this.meta.width / g.size, hh = this.meta.height / (g.hex ? g.size * Math.sqrt(3) / 2 : g.size);
+      note.textContent = `This canvas is about ${Math.ceil(w)} × ${Math.ceil(hh)} pixels of this size.` + (g.size * this.viewScale() < GRID_MIN ? ' The grid shows when you zoom in.' : '');
+      this.saveSettings(); this.requestRender();
+    };
+    const draw = () => {
+      box.replaceChildren(
+        seg([['sq', 'Squares'], ['hex', 'Hexagons']], s.hex ? 'hex' : 'sq', (v) => { s.hex = v === 'hex'; if (s.hex) { s.wide |= 1; pen.size = Math.max(4, pen.size); } changed(); draw(); }),
+        slider('Pixel size', pen.size, s.hex ? 4 : 1, PIXEL_MAX, 1, (v) => { pen.size = v; changed(); }, (v) => v + ' px'),
+        slider('Pen width', s.wide, 1, s.hex ? 9 : 10, s.hex ? 2 : 1, (v) => { s.wide = v; changed(); }, (v) => v + (v === 1 ? ' pixel' : ' pixels')),
+        toggle('Show the grid', s.grid, (v) => { s.grid = v; changed(); }), note);
+    };
+    draw(); changed();
+    return box;
+  }
+
+  private gridPicture: { key: string; c: OffscreenCanvas } | null = null;
+  /** Draws the pixel grid over the canvas while a tool uses it. Kept as a picture, so drawing stays quick. */
+  private drawPixelGrid(ctx: CanvasRenderingContext2D, m: DOMMatrix, scale: number, dpr: number) {
+    const o = this.selected;
+    if (!this.settings.pixel.grid || !this.onGrid() || (o.type !== 'drawing' && !(this.settings.tool === 'eraser' && ERASABLE.includes(o.type))) || this.surfaceOf(o)) return;
+    const g = this.gridCells();
+    if (g.size * scale / dpr < GRID_MIN) return;
+    const w = ctx.canvas.width, hh = ctx.canvas.height, W = this.meta.width, H = this.meta.height;
+    const key = [m.a, m.b, m.c, m.d, m.e, m.f, w, hh, W, H, g.size, g.hex, o.x, o.y].join();
+    if (this.gridPicture?.key !== key) {
+      const c = this.gridPicture && this.gridPicture.c.width === w && this.gridPicture.c.height === hh ? this.gridPicture.c : new OffscreenCanvas(w, hh);
+      const x = c.getContext('2d')!, inv = m.inverse();
+      x.setTransform(1, 0, 0, 1, 0, 0); x.clearRect(0, 0, w, hh); x.setTransform(m);
+      const b = boxOf([[0, 0], [w, 0], [0, hh], [w, hh]].map(([a, d]) => new DOMPoint(a, d).matrixTransform(inv)));
+      x.beginPath(); x.rect(0, 0, W, H); x.clip(); x.translate(o.x, o.y); x.beginPath();
+      gridPath(x, g, Math.max(0, b.x0) - o.x, Math.max(0, b.y0) - o.y, Math.min(W, b.x1) - o.x, Math.min(H, b.y1) - o.y);
+      x.lineWidth = dpr / scale; x.strokeStyle = 'rgba(118,128,150,0.42)'; x.stroke();
+      this.gridPicture = { key, c };
+    }
+    ctx.save(); ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.drawImage(this.gridPicture.c, 0, 0); ctx.restore();
+  }
+
   private penMenu(anchor: HTMLElement) {
     const box = h('div', { class: 'pen-menu' });
     let close = () => {};
@@ -1887,9 +1957,9 @@ export class Editor {
       const row = h('div', { class: 'pm-row' },
         h('button', {
           class: 'pm-item' + (b.id === this.settings.pen ? ' active' : ''),
-          onclick: () => { this.settings.pen = b.id; this.saveSettings(); this.refreshTools(); draw(); },
+          onclick: () => { this.pickPen(b.id); draw(); },
         }, h('span', { class: 'ic', html: (icons as Record<string, string>)[b.icon] ?? icons.brush }), h('span', { class: 'pm-name' }, b.name), h('span', { class: 'pm-desc' }, b.desc)),
-        h('button', { class: 'pm-edit', title: b.custom ? 'Edit brush' : 'Make an editable copy', html: b.custom ? icons.edit : icons.duplicate,
+        b.id === PIXEL_PEN ? null : h('button', { class: 'pm-edit', title: b.custom ? 'Edit brush' : 'Make an editable copy', html: b.custom ? icons.edit : icons.duplicate,
           onclick: () => { close(); this.openBrushEditor(b.custom ? b : null, b); } }));
       return row;
     };
@@ -1898,9 +1968,9 @@ export class Editor {
       const custom = all.filter((b) => b.custom);
       box.replaceChildren(
         h('div', { class: 'menu-head' }, 'Pens'),
-        h('div', { class: 'pm-list' }, ...BUILTIN_BRUSHES.slice(0, 12).map(item)),
+        h('div', { class: 'pm-list' }, ...BUILTIN_BRUSHES.slice(0, 13).map(item)),
         h('div', { class: 'menu-head' }, 'Downloaded brushes'),
-        h('div', { class: 'pm-list' }, ...BUILTIN_BRUSHES.slice(12).map(item)),
+        h('div', { class: 'pm-list' }, ...BUILTIN_BRUSHES.slice(13).map(item)),
         h('div', { class: 'menu-head' }, 'Custom brushes'),
         custom.length ? h('div', { class: 'pm-list' }, ...custom.map(item)) : h('p', { class: 'pm-note' }, 'None yet. Make one from scratch, copy a pen with its copy button, or import a brush file (.sketchbrush, GIMP .gbr) or a tip image.'),
         h('button', { class: 'btn small full', onclick: () => { close(); this.openBrushEditor(null); } }, h('span', { class: 'ic', html: icons.plus }), 'New custom brush'),
@@ -1912,8 +1982,8 @@ export class Editor {
 
   private openBrushEditor(def: BrushDef | null, copyFrom?: BrushDef) {
     brushEditor(def, copyFrom ?? null, this.settings.color, (saved) => {
-      if (saved) { this.settings.pen = saved.id; if (!this.settings.pens[saved.id]) this.settings.pens[saved.id] = { ...saved.defaults }; }
-      else if (!allBrushes().some((b) => b.id === this.settings.pen)) this.settings.pen = 'pen';
+      if (saved) { this.pickPen(saved.id); if (!this.settings.pens[saved.id]) this.settings.pens[saved.id] = { ...saved.defaults }; }
+      else if (!allBrushes().some((b) => b.id === this.settings.pen)) this.pickPen('pen');
       this.saveSettings(); this.refreshTools();
     });
   }
@@ -1924,7 +1994,7 @@ export class Editor {
     let close = () => {};
     const box = h('div', { class: 'pen-menu' },
       h('div', { class: 'pm-title' }, h('span', { class: 'ic', html: (icons as Record<string, string>)[def.icon] ?? icons.brush }), def.name + ' settings'),
-      slider('Size', s.size, 1, 300, 1, (v) => { s.size = v; this.saveSettings(); }, (v) => v + ' px'),
+      ...(def.id === PIXEL_PEN ? [this.pixelSettings()] : [slider('Size', s.size, 1, 300, 1, (v) => { s.size = v; this.saveSettings(); }, (v) => v + ' px')]),
       slider(def.mode === 'shade' || def.mode === 'light' ? 'Strength' : 'Opacity', Math.round(s.opacity * 100), 1, 100, 1, (v) => { s.opacity = v / 100; this.saveSettings(); }, (v) => v + '%'),
       slider('Smoothing', Math.round(s.smoothing * 100), 0, 100, 1, (v) => { s.smoothing = v / 100; this.saveSettings(); }, (v) => v + '%'),
     );
@@ -1937,8 +2007,8 @@ export class Editor {
     }
     box.append(
       h('div', { class: 'pm-btns' },
-        h('button', { class: 'btn small', onclick: () => { Object.assign(s, def.defaults); this.saveSettings(); close(); toast('Pen reset'); } }, 'Reset'),
-        h('button', { class: 'btn small', onclick: () => { close(); this.openBrushEditor(def.custom ? def : null, def); } }, def.custom ? 'Edit brush…' : 'Copy to custom…')),
+        h('button', { class: 'btn small', onclick: () => { Object.assign(s, def.defaults); if (def.id === PIXEL_PEN) Object.assign(this.settings.pixel, { hex: false, wide: 1, grid: true }); this.saveSettings(); this.requestRender(); close(); toast('Pen reset'); } }, 'Reset'),
+        def.id === PIXEL_PEN ? null : h('button', { class: 'btn small', onclick: () => { close(); this.openBrushEditor(def.custom ? def : null, def); } }, def.custom ? 'Edit brush…' : 'Copy to custom…')),
     );
     if (def.credit) box.append(h('p', { class: 'pm-note' }, def.credit));
     close = popover(anchor, box, 'right');
@@ -2057,11 +2127,13 @@ export class Editor {
   }
 
   private eraserMenu(anchor: HTMLElement) {
-    const s = this.settings.eraser;
+    const s = this.settings.eraser, size = h('div');
+    const kind = () => size.replaceChildren(this.settings.eraserKind === 'pixel' ? this.pixelSettings() : slider('Size', s.size, 1, 300, 1, (v) => { s.size = v; this.saveSettings(); }, (v) => v + ' px'));
+    kind();
     const box = h('div', { class: 'pen-menu' },
       h('div', { class: 'pm-title' }, 'Eraser'),
-      seg([['hard', 'Hard'], ['soft', 'Soft'], ['pressure', 'Pressure']], this.settings.eraserKind, (v) => { this.settings.eraserKind = v as Settings['eraserKind']; this.saveSettings(); }),
-      slider('Size', s.size, 1, 300, 1, (v) => { s.size = v; this.saveSettings(); }, (v) => v + ' px'),
+      seg([['hard', 'Hard'], ['soft', 'Soft'], ['pressure', 'Pressure'], ['pixel', 'Pixels']], this.settings.eraserKind, (v) => { this.settings.eraserKind = v as Settings['eraserKind']; this.saveSettings(); kind(); this.requestRender(); }),
+      size,
       slider('Strength', Math.round(s.opacity * 100), 1, 100, 1, (v) => { s.opacity = v / 100; this.saveSettings(); }, (v) => v + '%'),
       h('p', { class: 'pm-note' }, 'Erases the selected object. On Text, Images, Shapes, fills and Effects it only hides parts, so they stay editable: see “Erased parts” in their settings.'),
     );
@@ -2189,9 +2261,10 @@ export class Editor {
   }
 
   private bumpSize(dir: number) {
-    const s = this.settings.tool === 'eraser' ? this.settings.eraser : this.penSettings();
-    s.size = Math.max(1, Math.min(300, Math.round(s.size * (dir > 0 ? 1.2 : 1 / 1.2)) + (dir > 0 ? 1 : 0)));
+    const g = this.onGrid(), s = g ? this.penSettings(BUILTIN_BRUSHES.find((b) => b.id === PIXEL_PEN)!) : this.settings.tool === 'eraser' ? this.settings.eraser : this.penSettings();
+    s.size = Math.max(g && this.settings.pixel.hex ? 4 : 1, Math.min(g ? PIXEL_MAX : 300, Math.round(s.size * (dir > 0 ? 1.2 : 1 / 1.2)) + (dir > 0 ? 1 : 0)));
     this.saveSettings();
+    if (g) this.requestRender();
     toast('Size ' + s.size + ' px');
   }
 
@@ -2294,6 +2367,7 @@ export class Editor {
     const before = new Map<string, TileCanvas | null>();
     let def = erase ? { ...ERASER, ...ERASERS[this.settings.eraserKind] } : this.brush();
     if (mask) def = { ...def, mode: 'paint' };
+    if (erase ? this.settings.eraserKind === 'pixel' : def.id === PIXEL_PEN) def = { ...def, grid: this.gridCells() };
     const tint = this.settings.tints[def.id];
     if (!def.custom && tint) def = { ...def, tint: tint.on, tintAmount: tint.amount };
     // Even line thickness: every line of this Drawing is exactly as thick as the pen says
@@ -2309,6 +2383,7 @@ export class Editor {
       },
     );
     stroke.mirrors = this.mirrorsFor(o);
+    if (erase && def.grid) stroke.settings.smoothing = 0;
     return { stroke, before };
   }
 

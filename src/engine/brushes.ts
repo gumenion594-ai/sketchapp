@@ -5,6 +5,7 @@
 
 import { TileLayer, TILE, Ctx2D } from './tiles';
 import { cleanCurve } from './cleanCurve';
+import { GridCells, Cell, cellAt, cellBox, cellCentre, cellKey, cellLine, cellsUnder, fillCell, neatLine } from './grid';
 
 export type TipShape = 'round' | 'square' | 'chalk' | 'bristle' | 'image';
 /** paint: normal paint into a stroke buffer. smudge: drags pixels already there.
@@ -56,6 +57,8 @@ export interface BrushDef {
   /** shade / light: optional tint (uses the current colour) and how strong it is. */
   tint: boolean;
   tintAmount: number;
+  /** Pixel pen: fills whole pixels of this grid instead of stamping a tip. */
+  grid?: GridCells;
   defaults: PenSettings;
 }
 
@@ -70,6 +73,8 @@ const base: Omit<BrushDef, 'id' | 'name' | 'desc' | 'icon' | 'defaults'> = {
 const B = (d: Partial<BrushDef> & Pick<BrushDef, 'id' | 'name' | 'desc' | 'icon' | 'defaults'>): BrushDef => ({ ...base, ...d });
 
 const REVOY = 'Tip from David Revoy’s Krita brush kit (CC-BY 4.0, davidrevoy.com)';
+
+export const PIXEL_PEN = 'pixel';
 
 /** The starting pens from the design doc, plus a few extra brushes made from downloaded tips. */
 export const BUILTIN_BRUSHES: BrushDef[] = [
@@ -107,6 +112,8 @@ export const BUILTIN_BRUSHES: BrushDef[] = [
   B({ id: 'light', name: 'Light pen', desc: 'Lightens whatever is already there. Optional tint.', icon: 'light',
     hardness: 0.45, spacing: 0.08, sizePressure: 0.3, minSize: 0.7, opacityPressure: 0.5, mode: 'light',
     tintAmount: 0.4, defaults: { size: 40, opacity: 0.5, smoothing: 0.25 } }),
+  B({ id: PIXEL_PEN, name: 'Pixel pen', desc: 'Pixel art: fills big square or hexagonal pixels on a grid.', icon: 'pixel',
+    sizePressure: 0, defaults: { size: 16, opacity: 1, smoothing: 0 } }),
   // Extra brushes made from downloaded tips
   B({ id: 'flat', name: 'Flat brush', desc: 'Flat painting brush that turns with the stroke.', icon: 'brush', credit: REVOY,
     pileUp: true, tip: 'image', tipImage: 'brushes/flat.png', followDirection: true, spacing: 0.05, sizePressure: 0.4, minSize: 0.6,
@@ -503,6 +510,7 @@ export class Stroke {
 
   /** Finish: catch the smoothed line up with the pen's last position. */
   finish() {
+    if (this.def.grid && this.last && !this.settings.smoothing) { this.gridTo(this.def.grid, this.last, true); return; }
     if (this.lastInput && this.smoothed && this.settings.smoothing > 0) {
       const steps = 6;
       const s = this.smoothed, e = this.lastInput;
@@ -516,13 +524,67 @@ export class Stroke {
   /** Clears what this (buffered) stroke has painted so far. */
   reset() {
     this.buffer.clear();
+    this.cells.clear(); this.lastCell = null;
     this.last = null; this.smoothed = null; this.residual = 0; this.lastInput = null; this.rand = null; this.carries = [];
   }
 
   /** Repaints the stroke along exact points (shapes, draw by points, straightened lines). */
   replay(pts: Pt[]) {
     this.reset();
+    const g = this.def.grid;
+    if (g && g.wide <= 1 && pts.length) {
+      const path = [cellAt(g, pts[0].x, pts[0].y)];
+      for (const p of pts) path.push(...cellLine(g, path[path.length - 1], cellAt(g, p.x, p.y)));
+      for (const c of neatLine(g, path)) this.fillCells([c]);
+      return;
+    }
     for (const p of pts) this.moveTo(p);
+  }
+
+  /** Pixel pen: what this stroke has filled already, and where the pen was. */
+  private cells = new Set<string>();
+  private lastCell: Cell | null = null;
+
+  /** Pixel pen: fills every pixel between the last point and this one. */
+  private gridTo(g: GridCells, pt: Pt, end = false) {
+    // with an even width the pen sits between pixels
+    const off = !g.hex && Math.round(g.wide) % 2 === 0 ? g.size / 2 : 0;
+    const c = cellAt(g, pt.x + off, pt.y + off);
+    this.last = pt;
+    if (this.lastCell && !end && g.wide <= 1 && cellLine(g, this.lastCell, c).length === 1) {
+      // a pixel the pen only grazes waits: if the line goes on past it, it stays empty, so slanted lines are clean
+      const m = cellCentre(g, c);
+      if (Math.hypot(pt.x - m.x, pt.y - m.y) > g.size * 0.42) return;
+    }
+    for (const k of this.lastCell ? cellLine(g, this.lastCell, c) : [c]) { const m = cellCentre(g, k); this.fillCells(cellsUnder(g, m.x - off, m.y - off)); }
+    this.lastCell = c;
+  }
+
+  private fillCells(list: Cell[]) {
+    const g = this.def.grid!;
+    const one = (c: Cell) => {
+      const id = cellKey(c);
+      if (this.cells.has(id)) return;
+      this.cells.add(id);
+      const b = cellBox(g, c);
+      this.mark(b.x0, b.y0, b.x1, b.y1);
+      if (this.erase) {
+        this.target.layer.forRect(b.x0, b.y0, b.x1, b.y1, false, (ctx, _tx, _ty, key) => {
+          if (!this.touched.has(key)) { this.touched.add(key); this.target.beforeTouch(key, true); }
+          ctx.globalCompositeOperation = 'destination-out';
+          ctx.globalAlpha = this.settings.opacity;
+          ctx.fillStyle = '#000';
+          fillCell(ctx, g, c);
+          ctx.globalAlpha = 1;
+          ctx.globalCompositeOperation = 'source-over';
+        });
+      } else this.buffer.forRect(b.x0, b.y0, b.x1 - 1, b.y1 - 1, true, (ctx) => { ctx.fillStyle = this.color; fillCell(ctx, g, c); });
+    };
+    for (const c of list) {
+      one(c);
+      const m = cellCentre(g, c);
+      for (const t of this.mirrors) { const q = new DOMPoint(m.x, m.y).matrixTransform(t); one(cellAt(g, q.x, q.y)); }
+    }
   }
 
   /**
@@ -573,6 +635,7 @@ export class Stroke {
   }
 
   private moveTo(pt: Pt) {
+    if (this.def.grid) { this.gridTo(this.def.grid, pt); return; }
     if (!this.rand) this.rand = rng(Math.round(pt.x * 73856093) ^ Math.round(pt.y * 19349663) ^ 0x2545f491);
     if (!this.grainAt) {
       const r = rng(Math.round(pt.x * 2654435761) ^ Math.round(pt.y * 40503) ^ 0x6a09e667);

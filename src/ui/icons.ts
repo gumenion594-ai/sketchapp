@@ -12,6 +12,7 @@ export const icons = {
   export: P('<path d="M12 15V3M7 8l5-5 5 5"/><path d="M5 13v6a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-6"/>'),
   pen: P('<path d="M4 20l1.5-5L16 4.5a2.1 2.1 0 0 1 3 3L8.5 18z"/><path d="M14 6.5l3 3"/>'),
   pencil: P('<path d="M4 20l1.5-5L16 4.5a2.1 2.1 0 0 1 3 3L8.5 18z"/><path d="M5.5 15l3 3"/>'),
+  pixel: P('<rect x="4" y="4" width="16" height="16" rx="1"/><path d="M9.3 4v16M14.7 4v16M4 9.3h16M4 14.7h16"/><path d="M4 14.7h5.3V20H5a1 1 0 0 1-1-1zM9.3 9.3h5.4v5.4H9.3zM14.7 4H19a1 1 0 0 1 1 1v4.3h-5.3z" fill="currentColor" stroke="none"/>'),
   inker: P('<path d="M12 3l5 7-5 11-5-11z"/><circle cx="12" cy="11" r="1.6"/>'),
   highlighter: P('<path d="M9 15l-4 4h6l2-2"/><path d="M9 15l7-11 4 3-7 11z"/>'),
   eraser: P('<path d="M20 20H9L4 15a2 2 0 0 1 0-2.8L13.2 3a2 2 0 0 1 2.8 0l4 4a2 2 0 0 1 0 2.8L11 19"/><path d="M8 9.5l6.5 6.5"/>'),
