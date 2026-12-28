@@ -355,6 +355,10 @@ A Dummy can be moved, scaled and rotated like any object, in both views. Its pos
 
 **Face:** the Dummy's head has simple, low-detail face landmarks: eye areas (shallow sockets), a nose, a mouth line and ears. They are not a real face, just enough to show which way the head faces and tilts, and where the features sit for drawing proportions and perspective.
 
+### Rotation animation tool (idea)
+
+A tool for animating rotation. It does not only turn things around a point, but also shows them turning as seen from different angles. Not designed or built yet: the user is still thinking about it and will explain more later.
+
 ### Reference tools (to research)
 
 More drawing aids for referencing, beside the Dummy. Not designed or built yet: the user is researching which open-source tools to use. Like the Dummy, whatever they add would have Reference on by default (shown while drawing, left out of exports).
@@ -613,6 +617,7 @@ Big new parts:
 - [x] Material, with its presets
 - [x] More Material presets: cardboard, liquid chrome, tinfoil, gold, copper, wood, translucent plastic and polychrome
 - [x] Particle
+- [ ] Rotation animation tool: turning around a point, and as seen from different angles (idea, the user will explain more)
 
 Still open in 3D:
 
