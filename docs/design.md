@@ -359,6 +359,11 @@ A Dummy can be moved, scaled and rotated like any object, in both views. Its pos
 
 A tool for animating rotation. It does not only turn things around a point, but also shows them turning as seen from different angles. Not designed or built yet: the user is still thinking about it and will explain more later.
 
+Two ways to get there, from the user:
+
+- **With a Plane:** put the drawing on a 3D Plane, tilt the Plane, and do a simple rotation on it.
+- **With a formula, staying flat:** seen from an angle, a circle becomes an ellipse, so things turn along an ellipse instead of a circle. For a point at distance r from the centre, turned by angle t: across = r × cos(t), up and down = r × sin(t) × k. The viewing angle sets k: 1 is seen from straight above (a circle), 0 is seen from the side (a line). The part r × sin(t) also says what is nearer, so things at the front can be drawn larger and in front, and things at the back smaller and behind.
+
 ### Reference tools (to research)
 
 More drawing aids for referencing, beside the Dummy. Not designed or built yet: the user is researching which open-source tools to use. Like the Dummy, whatever they add would have Reference on by default (shown while drawing, left out of exports).
