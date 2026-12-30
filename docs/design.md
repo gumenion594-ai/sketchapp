@@ -113,6 +113,29 @@ In an Animation, the Canvas object holds only two kinds of children, side by sid
 
 Canvases and Books keep a plain Canvas object with its Background color, and no Defaults or Scene.
 
+### New layout for Animations (planned, being rethought)
+
+The user is rethinking how things are drawn in an Animation. This would probably replace the Scene object and the Defaults described above. Not built yet: the app still works as described in Frames and scenes.
+
+**Big groups instead of a Scene.** Every frame has the same few big groups:
+
+- **Backgrounds:** what is behind everything.
+- **Moving objects:** the things that are actively moving.
+- **In front:** things that appear in front of everything.
+- **References and storyboard:** reference pictures and storyboard sketches.
+
+**Scenes move to another editor.** Scenes can still be created and named, but in a separate editor instead of in the object list.
+
+**New frame gives a choice:** start blank, or copy the previous frame.
+
+Still to decide:
+
+- [ ] What a blank frame keeps: nothing at all, or still the Backgrounds?
+- [ ] Are References and storyboard left out of exports, like other Reference objects?
+- [ ] Can more big groups be added, or the four renamed?
+- [ ] Where do the Camera, sounds and Transitions go without a Scene object?
+- [ ] What happens to Animations already made with scenes?
+
 ### Camera
 
 Animations have a **Camera** object: a rectangle with the same proportions as the canvas that marks what is shown in each frame. Playback, the Export view, exports and Movies show only what is inside it, scaled to the export size.
@@ -623,6 +646,7 @@ Big new parts:
 - [x] More Material presets: cardboard, liquid chrome, tinfoil, gold, copper, wood, translucent plastic and polychrome
 - [x] Particle
 - [ ] Rotation animation tool: turning around a point, and as seen from different angles (idea, the user will explain more)
+- [ ] New layout for Animations: big groups instead of the Scene object, scenes in their own editor, and a blank or copied new frame (planned, being rethought)
 
 Still open in 3D:
 
