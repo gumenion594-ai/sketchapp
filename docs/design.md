@@ -387,6 +387,15 @@ Two ways to get there, from the user:
 - **With a Plane:** put the drawing on a 3D Plane, tilt the Plane, and do a simple rotation on it.
 - **With a formula, staying flat:** seen from an angle, a circle becomes an ellipse, so things turn along an ellipse instead of a circle. For a point at distance r from the centre, turned by angle t: across = r × cos(t), up and down = r × sin(t) × k. The viewing angle sets k: 1 is seen from straight above (a circle), 0 is seen from the side (a line). The part r × sin(t) also says what is nearer, so things at the front can be drawn larger and in front, and things at the back smaller and behind.
 
+### Grid object (planned)
+
+The user wants a Grid object: a grid you add to the picture like any other object, with different types to choose from. There will be both interior and exterior grids. Not designed or built yet.
+
+- **Interior grids:** for drawing the inside of a place, such as a room with its floor, walls and ceiling.
+- **Exterior grids:** for drawing outside, such as buildings and streets.
+
+To confirm with the user: whether interior and exterior mean this (rooms and buildings), which types of each there should be, and whether the grid is only a guide (Reference, not exported) or can also be part of the picture.
+
 ### Reference tools (to research)
 
 More drawing aids for referencing, beside the Dummy. Not designed or built yet: the user is researching which open-source tools to use. Like the Dummy, whatever they add would have Reference on by default (shown while drawing, left out of exports).
@@ -647,6 +656,7 @@ Big new parts:
 - [x] Particle
 - [ ] Rotation animation tool: turning around a point, and as seen from different angles (idea, the user will explain more)
 - [ ] New layout for Animations: big groups instead of the Scene object, scenes in their own editor, and a blank or copied new frame (planned, being rethought)
+- [ ] Grid object, with interior and exterior types (planned)
 
 Still open in 3D:
 
