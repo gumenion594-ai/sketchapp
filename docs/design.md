@@ -303,6 +303,7 @@ Every effect is deterministic and has adjustable settings.
 - **Saturation:** raise or lower colour intensity.
 - **Posterize:** cuts the colours down to a few flat bands, like a screen print or cel shading. Settings: number of levels per channel (2–16, default 4), an optional “Keep hue” mode that bands only brightness so colours don’t shift, and an optional dither (none, ordered, noise) to soften band edges. Deterministic: the same picture and settings always give the same result, so it holds steady across animation frames.
 - **Simplify (value study):** made mainly for reference images, to see the big shapes of light and shadow. It first smooths away small details, then sorts every pixel by brightness into a few groups, and paints each group one flat colour. Unlike Posterize it works on brightness, not on each colour separately, so it gives clean shapes instead of noisy patches. Settings: number of groups (2–6; 2 is a classic black-and-white notan), simplify amount (how much small detail is merged away, and specks smaller than a set size removed), where each group starts (draggable markers on a brightness bar, with a live preview), and colouring: **Greys** (black to white), **Palette** (pick a colour per group, for example black, red, yellow and white), or **Keep colours** (each shape filled with the average colour of the image there). Deterministic: the same image and settings always give the same shapes. Works on any object, but is most useful on an Image with the Reference toggle on.
+- **Light and dark (planned):** turns every light spot pure white and every dark spot pure black, with no greys in between, so it is different from Black and white. A Cutoff slider sets how bright a spot must be to turn white. It works like an effect, on any object. For an Image, it could also make a new Drawing, like Extract lines does. Simplify with 2 groups in Greys comes close already; this one is a simple version with a single slider.
 
 ## Clipping and editing rules
 
@@ -662,6 +663,7 @@ Big new parts:
 - [ ] Rotation animation tool: turning around a point, and as seen from different angles (idea, the user will explain more)
 - [ ] New layout for Animations: big groups instead of the Scene object, scenes in their own editor, and a blank or copied new frame (planned, being rethought)
 - [ ] Grid object, with interior and exterior types (planned)
+- [ ] Light and dark effect: pure black and white, with an adjustable cutoff (planned)
 
 Still open in 3D:
 
