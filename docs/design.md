@@ -393,6 +393,7 @@ The user wants a Grid object: a grid you add to the picture like any other objec
 
 - **Interior grids:** for drawing the inside of a place, such as a room with its floor, walls and ceiling.
 - **Exterior grids:** for drawing outside, such as buildings and streets.
+- **Different views:** each grid can be seen from different heights and angles, such as bird’s-eye view (from high above), ground view (from low down, near the ground), and more.
 
 To confirm with the user: whether interior and exterior mean this (rooms and buildings), which types of each there should be, and whether the grid is only a guide (Reference, not exported) or can also be part of the picture.
 
