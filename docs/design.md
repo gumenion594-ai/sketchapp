@@ -391,11 +391,13 @@ Two ways to get there, from the user:
 
 The user wants a Grid object: a grid you add to the picture like any other object, with different types to choose from. There will be both interior and exterior grids. Not designed or built yet.
 
-- **Interior grids:** for drawing the inside of a place, such as a room with its floor, walls and ceiling.
+- **Interior grids:** for drawing the inside of a place, such as a room with its floor, walls and ceiling. The user’s example: a room seen towards one corner, with two walls, the floor and the ceiling all covered in squares that get smaller towards the corner (two-point perspective), in thin black lines on white.
 - **Exterior grids:** for drawing outside, such as buildings and streets.
 - **Different views:** each grid can be seen from different heights and angles, such as bird’s-eye view (from high above), ground view (from low down, near the ground), and more.
 
-To confirm with the user: whether interior and exterior mean this (rooms and buildings), which types of each there should be, and whether the grid is only a guide (Reference, not exported) or can also be part of the picture.
+**Built by code:** the app draws every grid itself from its settings, with formulas; no grid pictures are used. So the lines stay sharp at any size, and the view, the room’s size and the size of the squares can be changed at any time.
+
+To confirm with the user: whether exterior means buildings and streets, which types of each there should be, and whether the grid is only a guide (Reference, not exported) or can also be part of the picture.
 
 ### Reference tools (to research)
 
