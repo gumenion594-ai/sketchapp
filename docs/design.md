@@ -397,6 +397,8 @@ The user wants a Grid object: a grid you add to the picture like any other objec
 
 **Built by code:** the app draws every grid itself from its settings, with formulas; no grid pictures are used. So the lines stay sharp at any size, and the view, the room’s size and the size of the squares can be changed at any time.
 
+**Interactive:** the grid is adjusted by dragging it on the canvas, like the perspective ruler in Clip Studio Paint, which the user pointed to. Ideas taken from it: dragging the eye level (horizon) and the vanishing points, tilting the eye level, and lines that snap to the grid’s directions while drawing, with snapping turned on or off. Clip Studio Paint can also use a 3D box as a room, with a perspective ruler that comes from it.
+
 To confirm with the user: whether exterior means buildings and streets, which types of each there should be, and whether the grid is only a guide (Reference, not exported) or can also be part of the picture.
 
 ### Reference tools (to research)
